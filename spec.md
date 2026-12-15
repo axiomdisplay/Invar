@@ -9,7 +9,7 @@ Pre-verification
 **Language:** Invar\
 **File extension:** `.iv`\
 **Compiler:** `invarc`\
-**Backend:** LLVM\
+**Backend:** LLVM 23.1.7\
 **Primary implementation goal:** Native systems programming\
 **Foundational objective:** Formally established memory safety
 
