@@ -1,0 +1,12 @@
+[package]
+name = "invar-mir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Compiler stage crate of the Invar compiler"
+repository.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

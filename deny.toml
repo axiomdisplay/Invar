@@ -1,0 +1,24 @@
+# Dependency policy configuration for cargo deny.
+#
+# The Invar compiler workspace has no third party dependencies. This
+# configuration documents the policy that keeps it that way. Every field
+# below applies to future dependency additions.
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+allow = ["Apache-2.0", "MIT", "Unicode-3.0", "Zlib", "BSD-3-Clause"]
+confidence-threshold = 0.93
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -1,0 +1,16 @@
+[package]
+name = "invarc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command line driver of the Invar compiler"
+repository.workspace = true
+
+[[bin]]
+name = "invarc"
+path = "src/main.rs"
+
+[dependencies]
+
+[lints]
+workspace = true

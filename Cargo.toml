@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/invar-arena",
+    "crates/invar-diagnostics",
+    "crates/invar-frontend",
+    "crates/invar-semantic",
+    "crates/invar-mir",
+    "crates/invar-interp",
+    "crates/invar-backend",
+    "crates/invarc",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/axiomdisplay/Invar"
+
+[profile.release]
+debug = true
+lto = "thin"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "deny"
+unused_must_use = "warn"
+
+[workspace.lints.clippy]
+all = "deny"
+pedantic = "warn"

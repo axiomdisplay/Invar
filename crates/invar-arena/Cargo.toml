@@ -1,0 +1,12 @@
+[package]
+name = "invar-arena"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Typed arena allocation with stable addresses, used for all dynamic memory in the Invar compiler"
+repository.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
