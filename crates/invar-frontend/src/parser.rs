@@ -1697,11 +1697,11 @@ impl Parser<'_> {
                 .map_err(|_| Bail::Exhausted)?;
             UseItems::Selection(List::from_positions(bind_start, 1))
         } else {
-            if !self.eat_punct(Punct::Semi) {
-                return Err(self.expected("`;`, `as`, or `::{` after the import path"));
-            }
             UseItems::LastSegment
         };
+        if !self.eat_punct(Punct::Semi) {
+            return Err(self.expected("`;` after the import declaration"));
+        }
         let path_span = first.span.to(path_end);
         let path = Path {
             segments: List::from_positions(seg_start, count),

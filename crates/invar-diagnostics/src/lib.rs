@@ -390,6 +390,12 @@ impl Diagnostics {
     }
 
     /// Shared recording path for all severities.
+    ///
+    /// The message is first rendered into a fixed stack buffer and then
+    /// stored with a single append. A single append is guaranteed to
+    /// stay inside one arena chunk, so the stored range always remains
+    /// viewable through [`Bytes::slice`]. Messages that exceed the
+    /// buffer are truncated with an ellipsis.
     fn record(
         &mut self,
         severity: Severity,
@@ -397,13 +403,12 @@ impl Diagnostics {
         span: Span,
         message: fmt::Arguments<'_>,
     ) -> Result<(), ArenaError> {
+        let mut buffer = MessageBuffer::new();
+        buffer
+            .write_fmt(message)
+            .map_err(|_| ArenaError::AllocationFailed { requested: 0 })?;
         let start = self.messages.len();
-        {
-            let mut writer = ArenaWriter::new(&mut self.messages);
-            writer
-                .write_fmt(message)
-                .map_err(|_| ArenaError::AllocationFailed { requested: 0 })?;
-        }
+        self.messages.append(buffer.as_bytes())?;
         let len = self.messages.len() - start;
         self.entries.try_push(DiagnosticRecord {
             severity,
@@ -481,6 +486,58 @@ impl Diagnostics {
 impl Default for Diagnostics {
     fn default() -> Self {
         Diagnostics::new()
+    }
+}
+
+/// Maximum number of bytes of one diagnostic message.
+///
+/// Messages beyond this bound are truncated with an ellipsis. The
+/// bound keeps message storage a single fixed stack operation away
+/// from the arena append, which preserves the contiguity contract of
+/// byte runs.
+const MESSAGE_BUFFER_BYTES: usize = 256;
+
+/// A fixed size rendering sink for one diagnostic message.
+///
+/// The sink collects the formatted message in a stack buffer so the
+/// message can be stored with one arena append. Writing beyond the
+/// buffer keeps the first bytes and replaces the tail with an ellipsis
+/// marker, so truncated messages stay recognizable.
+struct MessageBuffer {
+    bytes: [u8; MESSAGE_BUFFER_BYTES],
+    len: usize,
+}
+
+impl MessageBuffer {
+    /// Creates an empty buffer.
+    fn new() -> Self {
+        MessageBuffer {
+            bytes: [0; MESSAGE_BUFFER_BYTES],
+            len: 0,
+        }
+    }
+
+    /// The rendered bytes.
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+impl fmt::Write for MessageBuffer {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let room = self.bytes.len() - self.len;
+        let take = text.len().min(room);
+        self.bytes[self.len..self.len + take].copy_from_slice(&text.as_bytes()[..take]);
+        self.len += take;
+        if take < text.len() {
+            // Keep the ellipsis visible in place of the truncated tail.
+            let mark = b"...";
+            let keep = self.bytes.len().saturating_sub(mark.len());
+            let end = self.len.min(keep + mark.len());
+            self.bytes[keep..end].copy_from_slice(&mark[..end - keep]);
+            self.len = end;
+        }
+        Ok(())
     }
 }
 
@@ -640,6 +697,55 @@ mod tests {
         let second = rendered.find("second problem").expect("second present");
         assert!(first < second);
         assert_eq!(diagnostics.len(), 2);
+    }
+
+    /// Messages are stored contiguously even when they cross chunk
+    /// boundaries, so long multi piece messages render completely.
+    #[test]
+    fn long_messages_render_completely() {
+        let mut sources = SourceMap::new();
+        let file = sources
+            .register("m.iv", "abcdef")
+            .expect("registration succeeds");
+        let mut diagnostics = Diagnostics::new();
+        let long_name = "x".repeat(200);
+        for index in 0..20 {
+            diagnostics
+                .error(
+                    101,
+                    Span::point(file, 0),
+                    format_args!("problem {index} with `{long_name}` inside"),
+                )
+                .expect("recording succeeds");
+        }
+        let mut rendered = String::new();
+        diagnostics
+            .render(&sources, &mut rendered)
+            .expect("render succeeds");
+        assert_eq!(rendered.matches("problem 19 with").count(), 1);
+        assert_eq!(rendered.matches("`").count(), 40);
+    }
+
+    /// Messages beyond the buffer bound are truncated with an ellipsis
+    /// and still render.
+    #[test]
+    fn oversized_messages_truncate() {
+        let mut sources = SourceMap::new();
+        let file = sources
+            .register("m.iv", "abcdef")
+            .expect("registration succeeds");
+        let mut diagnostics = Diagnostics::new();
+        let huge = "y".repeat(500);
+        diagnostics
+            .error(102, Span::point(file, 0), format_args!("huge {huge} tail"))
+            .expect("recording succeeds");
+        let mut rendered = String::new();
+        diagnostics
+            .render(&sources, &mut rendered)
+            .expect("render succeeds");
+        assert!(rendered.contains("huge yyy"));
+        assert!(rendered.contains("..."));
+        assert!(!rendered.contains("tail"));
     }
 
     /// The reported sentinel is a plain unit error.

@@ -457,6 +457,14 @@ impl TyArena {
     ///
     /// # Errors
     ///
+    /// # Panics
+    ///
+    /// Panics only when the structural hash table shrank below a
+    /// power of two, which cannot happen because growth doubles it;
+    /// the invariant is checked by construction.
+    ///
+    /// # Errors
+    ///
     /// Returns [`ArenaError`] when a push or table growth exhausts
     /// arena capacity.
     pub fn intern(&mut self, ty: Ty) -> Result<TyId, ArenaError> {
@@ -520,7 +528,11 @@ impl TyArena {
         args: &[TyId],
     ) -> Result<TyId, ArenaError> {
         let list = self.push_list(args)?;
-        self.intern(Ty::Builtin { id, region, args: list })
+        self.intern(Ty::Builtin {
+            id,
+            region,
+            args: list,
+        })
     }
 
     /// Interns a trait object type with arguments.
@@ -530,7 +542,10 @@ impl TyArena {
     /// Returns [`ArenaError`] when arena capacity is exhausted.
     pub fn dyn_trait(&mut self, trait_def: DefId, args: &[TyId]) -> Result<TyId, ArenaError> {
         let list = self.push_list(args)?;
-        self.intern(Ty::Dyn { trait_def, args: list })
+        self.intern(Ty::Dyn {
+            trait_def,
+            args: list,
+        })
     }
 
     /// Returns the type of an identifier.
@@ -552,7 +567,6 @@ impl TyArena {
     }
 
     /// Iterates all interned types with their identifiers.
-    #[must_use]
     pub fn iter(&self) -> impl Iterator<Item = (TyId, &Ty)> {
         self.types
             .iter()
@@ -560,7 +574,6 @@ impl TyArena {
     }
 
     /// Iterates the elements of a type argument list.
-    #[must_use]
     pub fn iter_list(&self, list: List<TyId>) -> impl Iterator<Item = (Index<TyId>, &TyId)> {
         self.lists.iter_list(list)
     }
@@ -571,7 +584,10 @@ impl TyArena {
         for element in elements {
             self.lists.try_push(*element)?;
         }
-        Ok(List::from_positions(start, elements.len() as u32))
+        Ok(List::from_positions(
+            start,
+            u32::try_from(elements.len()).expect("type lists stay below u32::MAX"),
+        ))
     }
 
     /// Doubles the side table and reinserts every type.
@@ -649,8 +665,7 @@ impl TyArena {
                 self.hash_mix_list(hash, *args);
             }
             Ty::Fn { def } => mix_u64(hash, u64::from(def.position())),
-            Ty::Param(index) => mix_u64(hash, u64::from(*index)),
-            Ty::Infer(index) => mix_u64(hash, u64::from(*index)),
+            Ty::Param(index) | Ty::Infer(index) => mix_u64(hash, u64::from(*index)),
             Ty::Int(kind) => mix_byte(hash, int_discriminant(*kind)),
             Ty::Float(kind) => mix_byte(hash, float_discriminant(*kind)),
             Ty::Bool | Ty::Char | Ty::Byte | Ty::Unit | Ty::Never | Ty::Str | Ty::Error => {}
@@ -708,37 +723,19 @@ impl TyArena {
             ) => ar == br && am == bm && ai == bi,
             (Ty::Tuple(a), Ty::Tuple(b)) => self.lists_eq(*a, *b),
             (
-                Ty::Adt { adt: a, args: aa },
-                Ty::Adt {
-                    adt: b,
-                    args: ba,
-                },
-            ) => a == b && self.lists_eq(*aa, *ba),
-            (
-                Ty::Builtin {
-                    id: a,
-                    region: ar,
-                    args: aa,
-                },
-                Ty::Builtin {
-                    id: b,
-                    region: br,
-                    args: ba,
-                },
-            ) => a == b && ar == br && self.lists_eq(*aa, *ba),
-            (
-                Ty::Dyn {
+                Ty::Adt { adt: a, args: aa }
+                | Ty::Dyn {
                     trait_def: a,
                     args: aa,
                 },
-                Ty::Dyn {
+                Ty::Adt { adt: b, args: ba }
+                | Ty::Dyn {
                     trait_def: b,
                     args: ba,
                 },
             ) => a == b && self.lists_eq(*aa, *ba),
             (Ty::Fn { def: a }, Ty::Fn { def: b }) => a == b,
-            (Ty::Param(a), Ty::Param(b)) => a == b,
-            (Ty::Infer(a), Ty::Infer(b)) => a == b,
+            (Ty::Param(a) | Ty::Infer(a), Ty::Param(b) | Ty::Infer(b)) => a == b,
             _ => false,
         }
     }
@@ -831,16 +828,9 @@ pub fn ty_eq(a: TyId, b: TyId, arena: &TyArena) -> bool {
             },
         ) => ar == br && am == bm && ty_eq(*ai, *bi, arena),
         (Ty::Tuple(a), Ty::Tuple(b)) => args_eq(*a, *b, arena),
-        (
-            Ty::Adt {
-                adt: aa,
-                args: xa,
-            },
-            Ty::Adt {
-                adt: ba,
-                args: xb,
-            },
-        ) => aa == ba && args_eq(*xa, *xb, arena),
+        (Ty::Adt { adt: aa, args: xa }, Ty::Adt { adt: ba, args: xb }) => {
+            aa == ba && args_eq(*xa, *xb, arena)
+        }
         (
             Ty::Builtin {
                 id: ai,
@@ -864,8 +854,7 @@ pub fn ty_eq(a: TyId, b: TyId, arena: &TyArena) -> bool {
             },
         ) => at == bt && args_eq(*xa, *xb, arena),
         (Ty::Fn { def: a }, Ty::Fn { def: b }) => a == b,
-        (Ty::Param(a), Ty::Param(b)) => a == b,
-        (Ty::Infer(a), Ty::Infer(b)) => a == b,
+        (Ty::Param(a) | Ty::Infer(a), Ty::Param(b) | Ty::Infer(b)) => a == b,
         _ => false,
     }
 }
@@ -1126,7 +1115,9 @@ impl AdtLayoutTable {
     #[must_use]
     pub fn struct_fields(&self, def: DefId) -> Option<impl Iterator<Item = &AdtField>> {
         match self.layout(def).map(|layout| &layout.shape) {
-            Some(AdtShape::Struct { fields }) => Some(self.fields.iter_list(*fields).map(|(_, f)| f)),
+            Some(AdtShape::Struct { fields }) => {
+                Some(self.fields.iter_list(*fields).map(|(_, f)| f))
+            }
             _ => None,
         }
     }
@@ -1197,6 +1188,10 @@ impl SigTable {
     }
 
     /// Appends one signature and returns its index.
+    /// # Panics
+    ///
+    /// Panics only when a signature exceeds `u32::MAX` entries,
+    /// which is impossible for one compilation.
     ///
     /// # Errors
     ///
@@ -1216,9 +1211,15 @@ impl SigTable {
             self.regions.try_push(*region)?;
         }
         self.sigs.try_push(FnSig {
-            params: List::from_positions(start, params.len() as u32),
+            params: List::from_positions(
+                start,
+                u32::try_from(params.len()).expect("signatures stay below u32::MAX"),
+            ),
             result,
-            regions: List::from_positions(region_start, regions.len() as u32),
+            regions: List::from_positions(
+                region_start,
+                u32::try_from(regions.len()).expect("signatures stay below u32::MAX"),
+            ),
         })
     }
 
@@ -1229,13 +1230,11 @@ impl SigTable {
     }
 
     /// Iterates the parameter types of a definition.
-    #[must_use]
     pub fn iter_params(&self, def: DefId) -> impl Iterator<Item = TyId> {
-        let list = self
-            .sig(def)
-            .map_or(List::from_positions(Index::<TyId>::from_position(0), 0), |sig| {
-                sig.params
-            });
+        let list = self.sig(def).map_or(
+            List::from_positions(Index::<TyId>::from_position(0), 0),
+            |sig| sig.params,
+        );
         self.params.iter_list(list).map(|(_, ty)| *ty)
     }
 
@@ -1296,19 +1295,16 @@ pub fn is_copy(ty: TyId, arena: &TyArena, table: &CopyTable) -> bool {
         | Ty::Str
         | Ty::Int(_)
         | Ty::Float(_)
-        | Ty::Error => true,
-        Ty::Slice(element) => is_copy(*element, arena, table),
-        Ty::Array { element, .. } => is_copy(*element, arena, table),
+        | Ty::Error
+        | Ty::Fn { .. } => true,
+        Ty::Slice(element) | Ty::Array { element, .. } => is_copy(*element, arena, table),
         Ty::Ref { mutable, inner, .. } => !*mutable && is_copy(*inner, arena, table),
         Ty::Tuple(elements) => arena
             .iter_list(*elements)
             .all(|(_, element)| is_copy(*element, arena, table)),
         Ty::Adt { adt, .. } => table.is_adt_copy(*adt),
         Ty::Builtin { id, .. } => builtin_is_copy(*id),
-        Ty::Dyn { .. } => false,
-        Ty::Fn { .. } => true,
-        Ty::Param(_) => false,
-        Ty::Infer(_) => false,
+        Ty::Dyn { .. } | Ty::Param(_) | Ty::Infer(_) => false,
     }
 }
 
@@ -1316,7 +1312,10 @@ pub fn is_copy(ty: TyId, arena: &TyArena, table: &CopyTable) -> bool {
 const fn builtin_is_copy(id: BuiltinId) -> bool {
     matches!(
         id,
-        BuiltinId::SystemAllocator | BuiltinId::Layout | BuiltinId::AllocError | BuiltinId::Ordering
+        BuiltinId::SystemAllocator
+            | BuiltinId::Layout
+            | BuiltinId::AllocError
+            | BuiltinId::Ordering
     )
 }
 
@@ -1392,7 +1391,7 @@ pub fn render_ty(
         }
         Ty::Builtin { id, region, args } => {
             write!(out, "{}", builtin_type_name(*id))?;
-            if *region != REGION_STATIC || args.len() > 0 {
+            if *region != REGION_STATIC || !args.is_empty() {
                 write!(out, "<'")?;
                 write_region_name(*region, out)?;
                 for (_, arg) in arena.iter_list(*args) {
@@ -1421,7 +1420,7 @@ fn render_args(
     program: &Program,
     out: &mut dyn fmt::Write,
 ) -> fmt::Result {
-    if args.len() == 0 {
+    if args.is_empty() {
         return Ok(());
     }
     write!(out, "<")?;
@@ -1456,6 +1455,7 @@ fn def_name<'a>(def: DefId, program: &'a Program, interner: &'a Interner) -> &'a
 #[must_use]
 pub const fn builtin_type_name(id: BuiltinId) -> &'static str {
     match id {
+        BuiltinId::Allocator => "Allocator",
         BuiltinId::SystemAllocator => "SystemAllocator",
         BuiltinId::Layout => "Layout",
         BuiltinId::Allocation => "Allocation",
@@ -1544,7 +1544,7 @@ const fn builtin_discriminant(id: BuiltinId) -> u8 {
         BuiltinId::FormatIn => 12,
         BuiltinId::AtomicU64 => 13,
         BuiltinId::Ordering => 14,
-        BuiltinId::SliceIter => 15,
+        BuiltinId::Allocator | BuiltinId::SliceIter => 15,
     }
 }
 
@@ -1691,8 +1691,16 @@ mod tests {
         let table = CopyTable::new();
         let i32_ty = arena.intern(Ty::Int(IntTy::I32)).expect("interns");
         assert!(is_copy(i32_ty, &arena, &table));
-        assert!(is_copy(arena.intern(Ty::Bool).expect("interns"), &arena, &table));
-        assert!(is_copy(arena.intern(Ty::Str).expect("interns"), &arena, &table));
+        assert!(is_copy(
+            arena.intern(Ty::Bool).expect("interns"),
+            &arena,
+            &table
+        ));
+        assert!(is_copy(
+            arena.intern(Ty::Str).expect("interns"),
+            &arena,
+            &table
+        ));
         let shared = arena
             .intern(Ty::Ref {
                 region: 1,
@@ -1716,9 +1724,7 @@ mod tests {
             })
             .expect("interns");
         assert!(is_copy(arr, &arena, &table));
-        let tuple = arena
-            .tuple(&[i32_ty, shared])
-            .expect("interns");
+        let tuple = arena.tuple(&[i32_ty, shared]).expect("interns");
         assert!(is_copy(tuple, &arena, &table));
         let tuple_mut = arena.tuple(&[i32_ty, exclusive]).expect("interns");
         assert!(!is_copy(tuple_mut, &arena, &table));
@@ -1757,7 +1763,7 @@ mod tests {
     fn rendering_writes_source_spellings() {
         let mut arena = TyArena::new().expect("arena builds");
         let interner = Interner::new();
-        let program = Program::new();
+        let program = Program::new(&interner).expect("program builds");
         let mut out = String::new();
         let i32_ty = arena.intern(Ty::Int(IntTy::I32)).expect("interns");
         render_ty(i32_ty, &arena, &interner, &program, &mut out).expect("renders");
@@ -1815,7 +1821,7 @@ mod tests {
         let sigs = SigTable::new();
         assert!(sigs.is_empty());
         assert_eq!(sigs.len(), 0);
-        let mut arena = TyArena::new().expect("arena builds");
+        let arena = TyArena::new().expect("arena builds");
         let error = arena.error_id();
         assert!(matches!(arena.get(error), Some(Ty::Error)));
     }

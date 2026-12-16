@@ -99,9 +99,9 @@
 use invar_arena::{Arena, ArenaError, Index, List, Symbol};
 use invar_diagnostics::{Diagnostics, Reported, Span};
 
-use crate::builtins::{is_allocator_trait, is_marker_trait, BuiltinId};
+use crate::builtins::{BuiltinId, is_allocator_trait, is_marker_trait};
 use crate::resolve::DefId;
-use crate::types::{is_copy, ty_eq, CopyTable, Ty, TyArena, TyId};
+use crate::types::{CopyTable, Ty, TyArena, TyId, is_copy, ty_eq};
 
 /// Identifies a trait: a user trait definition or a builtin trait.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -199,7 +199,6 @@ impl ImplTable {
     }
 
     /// Iterates all stored records.
-    #[must_use]
     pub fn iter(&self) -> impl Iterator<Item = (Index<ImplRecord>, &ImplRecord)> {
         self.records.iter()
     }
@@ -247,35 +246,31 @@ impl ImplTable {
     pub fn register(
         &mut self,
         arena: &TyArena,
-        input: ImplRecordInput<'_>,
+        input: &ImplRecordInput<'_>,
         span: Span,
         diags: &mut Diagnostics,
     ) -> Result<(), Reported> {
-        if let Some(trait_id) = input.trait_id {
-            if let TraitId::Builtin(builtin) = trait_id {
-                if is_allocator_trait(builtin) {
-                    let _ = diags.error(
-                        421,
-                        span,
-                        format_args!(
-                            "the Allocator trait is sealed to verified implementations"
-                        ),
-                    );
-                    return Err(Reported);
-                }
-                if is_marker_trait(builtin) {
-                    let _ = diags.error(
-                        422,
-                        span,
-                        format_args!(
-                            "marker traits are compiler verified and cannot be implemented"
-                        ),
-                    );
-                    return Err(Reported);
-                }
+        if let Some(TraitId::Builtin(builtin)) = input.trait_id {
+            if is_allocator_trait(builtin) {
+                let _ = diags.error(
+                    421,
+                    span,
+                    format_args!("the Allocator trait is sealed to verified implementations"),
+                );
+                return Err(Reported);
+            }
+            if is_marker_trait(builtin) {
+                let _ = diags.error(
+                    422,
+                    span,
+                    format_args!("marker traits are compiler verified and cannot be implemented"),
+                );
+                return Err(Reported);
             }
         }
-        let trait_is_local = input.trait_id.is_some_and(|id| matches!(id, TraitId::User(_)));
+        let trait_is_local = input
+            .trait_id
+            .is_some_and(|id| matches!(id, TraitId::User(_)));
         let self_is_local = matches!(arena.get(input.self_ty), Some(Ty::Adt { .. }));
         if !trait_is_local && !self_is_local {
             let _ = diags.error(
@@ -317,21 +312,20 @@ impl ImplTable {
                 }
             }
         }
-        match self.push(input) {
-            Ok(()) => Ok(()),
-            Err(_) => {
-                let _ = diags.error(
-                    499,
-                    span,
-                    format_args!("implementation table capacity exhausted"),
-                );
-                Err(Reported)
-            }
+        if let Ok(()) = self.push(input) {
+            Ok(())
+        } else {
+            let _ = diags.error(
+                499,
+                span,
+                format_args!("implementation table capacity exhausted"),
+            );
+            Err(Reported)
         }
     }
 
     /// Appends one record without rule checks.
-    fn push(&mut self, input: ImplRecordInput<'_>) -> Result<(), ArenaError> {
+    fn push(&mut self, input: &ImplRecordInput<'_>) -> Result<(), ArenaError> {
         let start = self.methods.next_index();
         for method in input.methods {
             self.methods.try_push(MethodRef {
@@ -344,7 +338,11 @@ impl ImplTable {
             impl_def: input.impl_def,
             trait_id: input.trait_id,
             self_ty: input.self_ty,
-            methods: List::from_positions(start, input.methods.len() as u32),
+            methods: List::from_positions(
+                start,
+                u32::try_from(input.methods.len())
+                    .map_err(|_| ArenaError::CapacityExceeded { limit: u32::MAX })?,
+            ),
         })?;
         Ok(())
     }
@@ -577,7 +575,9 @@ mod tests {
 
     /// Builds a builtin self type for tests.
     fn builtin_self(arena: &mut TyArena) -> TyId {
-        let i32_ty = arena.intern(Ty::Int(crate::types::IntTy::I32)).expect("interns");
+        let i32_ty = arena
+            .intern(Ty::Int(crate::types::IntTy::I32))
+            .expect("interns");
         arena
             .builtin(BuiltinId::Vec, 1, &[i32_ty])
             .expect("interns")
@@ -601,7 +601,7 @@ mod tests {
         table
             .register(
                 &arena,
-                ImplRecordInput {
+                &ImplRecordInput {
                     impl_def: def(2),
                     trait_id: Some(TraitId::User(def(3))),
                     self_ty,
@@ -614,7 +614,7 @@ mod tests {
         let second = table
             .register(
                 &arena,
-                ImplRecordInput {
+                &ImplRecordInput {
                     impl_def: def(4),
                     trait_id: Some(TraitId::User(def(3))),
                     self_ty,
@@ -633,7 +633,9 @@ mod tests {
     fn distinct_impls_register_and_resolve() {
         let mut arena = arena();
         let mut interner = interner();
-        let i32_ty = arena.intern(Ty::Int(crate::types::IntTy::I32)).expect("interns");
+        let i32_ty = arena
+            .intern(Ty::Int(crate::types::IntTy::I32))
+            .expect("interns");
         let first_self = adt_self(&mut arena);
         let second_self = arena.adt(def(5), &[]).expect("interns");
         let vec_self = arena
@@ -649,7 +651,7 @@ mod tests {
             table
                 .register(
                     &arena,
-                    ImplRecordInput {
+                    &ImplRecordInput {
                         impl_def: def(2),
                         trait_id: Some(trait_id),
                         self_ty,
@@ -663,12 +665,22 @@ mod tests {
         assert_eq!(table.len(), 3);
         assert!(table.find(trait_id, first_self, &arena).is_some());
         assert!(table.find(trait_id, vec_self, &arena).is_some());
-        assert!(table.find(TraitId::User(def(9)), first_self, &arena).is_none());
-        assert!(table.find_trait_method(trait_id, first_self, &arena, name).is_some());
+        assert!(
+            table
+                .find(TraitId::User(def(9)), first_self, &arena)
+                .is_none()
+        );
+        assert!(
+            table
+                .find_trait_method(trait_id, first_self, &arena, name)
+                .is_some()
+        );
         let missing = interner.intern("missing").expect("interns");
-        assert!(table
-            .find_trait_method(trait_id, first_self, &arena, missing)
-            .is_none());
+        assert!(
+            table
+                .find_trait_method(trait_id, first_self, &arena, missing)
+                .is_none()
+        );
     }
 
     /// Inherent implementations collide on repeated method names.
@@ -684,7 +696,7 @@ mod tests {
         table
             .register(
                 &arena,
-                ImplRecordInput {
+                &ImplRecordInput {
                     impl_def: def(2),
                     trait_id: None,
                     self_ty,
@@ -695,24 +707,26 @@ mod tests {
             )
             .expect("registers");
         let other = methods(&mut interner, "translate", def(6));
-        assert!(table
-            .register(
-                &arena,
-                ImplRecordInput {
-                    impl_def: def(3),
-                    trait_id: None,
-                    self_ty,
-                    methods: &other,
-                },
-                span,
-                &mut diags,
-            )
-            .is_err());
+        assert!(
+            table
+                .register(
+                    &arena,
+                    &ImplRecordInput {
+                        impl_def: def(3),
+                        trait_id: None,
+                        self_ty,
+                        methods: &other,
+                    },
+                    span,
+                    &mut diags,
+                )
+                .is_err()
+        );
         let renamed = methods(&mut interner, "magnitude", def(7));
         table
             .register(
                 &arena,
-                ImplRecordInput {
+                &ImplRecordInput {
                     impl_def: def(4),
                     trait_id: None,
                     self_ty,
@@ -735,18 +749,17 @@ mod tests {
         let mut diags = Diagnostics::new();
         let span = span();
         let methods = methods(&mut interner, "allocate", def(1));
-        let result = table
-            .register(
-                &arena,
-                ImplRecordInput {
-                    impl_def: def(2),
-                    trait_id: Some(TraitId::Builtin(BuiltinId::SystemAllocator)),
-                    self_ty,
-                    methods: &methods,
-                },
-                span,
-                &mut diags,
-            );
+        let result = table.register(
+            &arena,
+            &ImplRecordInput {
+                impl_def: def(2),
+                trait_id: Some(TraitId::Builtin(BuiltinId::Allocator)),
+                self_ty,
+                methods: &methods,
+            },
+            span,
+            &mut diags,
+        );
         assert!(result.is_err());
         assert_eq!(table.len(), 0);
     }
@@ -762,19 +775,21 @@ mod tests {
         let span = span();
         let methods = methods(&mut interner, "nothing", def(1));
         for builtin in [BuiltinId::Send, BuiltinId::Sync, BuiltinId::Copy] {
-            assert!(table
-                .register(
-                    &arena,
-                    ImplRecordInput {
-                        impl_def: def(2),
-                        trait_id: Some(TraitId::Builtin(builtin)),
-                        self_ty,
-                        methods: &methods,
-                    },
-                    span,
-                    &mut diags,
-                )
-                .is_err());
+            assert!(
+                table
+                    .register(
+                        &arena,
+                        &ImplRecordInput {
+                            impl_def: def(2),
+                            trait_id: Some(TraitId::Builtin(builtin)),
+                            self_ty,
+                            methods: &methods,
+                        },
+                        span,
+                        &mut diags,
+                    )
+                    .is_err()
+            );
         }
         assert_eq!(table.len(), 0);
     }
@@ -790,25 +805,27 @@ mod tests {
         let methods = methods(&mut interner, "render", def(1));
         // Builtin trait for a builtin type: rejected.
         let vec_self = builtin_self(&mut arena);
-        assert!(table
-            .register(
-                &arena,
-                ImplRecordInput {
-                    impl_def: def(2),
-                    trait_id: Some(TraitId::Builtin(BuiltinId::Display)),
-                    self_ty: vec_self,
-                    methods: &methods,
-                },
-                span,
-                &mut diags,
-            )
-            .is_err());
+        assert!(
+            table
+                .register(
+                    &arena,
+                    &ImplRecordInput {
+                        impl_def: def(2),
+                        trait_id: Some(TraitId::Builtin(BuiltinId::Display)),
+                        self_ty: vec_self,
+                        methods: &methods,
+                    },
+                    span,
+                    &mut diags,
+                )
+                .is_err()
+        );
         // Builtin trait for a user type: accepted.
         let adt_ty = adt_self(&mut arena);
         table
             .register(
                 &arena,
-                ImplRecordInput {
+                &ImplRecordInput {
                     impl_def: def(3),
                     trait_id: Some(TraitId::Builtin(BuiltinId::Display)),
                     self_ty: adt_ty,
@@ -823,7 +840,7 @@ mod tests {
         table
             .register(
                 &arena,
-                ImplRecordInput {
+                &ImplRecordInput {
                     impl_def: def(4),
                     trait_id: Some(TraitId::User(def(5))),
                     self_ty: other_vec,
@@ -841,7 +858,9 @@ mod tests {
     fn derive_copy_verdict_follows_rules() {
         let mut arena = arena();
         let table = CopyTable::new();
-        let i32_ty = arena.intern(Ty::Int(crate::types::IntTy::I32)).expect("interns");
+        let i32_ty = arena
+            .intern(Ty::Int(crate::types::IntTy::I32))
+            .expect("interns");
         assert!(matches!(
             derive_copy_verdict(&[i32_ty], false, &arena, &table),
             DeriveCopyVerdict::Eligible

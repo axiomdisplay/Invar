@@ -86,7 +86,7 @@
 use invar_arena::{Interner, Symbol};
 use invar_diagnostics::{Diagnostics, Reported, Span};
 
-use crate::types::{RegionId, Ty, TyArena, TyId, REGION_STATIC};
+use crate::types::{REGION_STATIC, RegionId, Ty, TyArena, TyId};
 
 /// Lifetime facts of one function signature.
 ///
@@ -157,10 +157,10 @@ pub enum Elision {
 /// Constant time.
 #[must_use]
 pub fn resolve_elided_output(elided_inputs: u32, first_elided: Option<RegionId>) -> Elision {
-    if elided_inputs == 1 {
-        if let Some(region) = first_elided {
-            return Elision::Inherited(region);
-        }
+    if elided_inputs == 1
+        && let Some(region) = first_elided
+    {
+        return Elision::Inherited(region);
     }
     Elision::Ambiguous
 }
@@ -306,10 +306,8 @@ pub fn check_signature(
     // includes regions nested inside composites and containers.
     let mut untied: Option<RegionId> = None;
     collect_regions(result, arena, &mut |region| {
-        if region != REGION_STATIC && !region_is_input(region, params, arena) {
-            if untied.is_none() {
-                untied = Some(region);
-            }
+        if region != REGION_STATIC && !region_is_input(region, params, arena) && untied.is_none() {
+            untied = Some(region);
         }
     });
     if let Some(region) = untied {
@@ -390,7 +388,9 @@ mod tests {
         assert_eq!(regions[0], Some(2));
         assert_eq!(regions[1], Some(1));
         // Containers report their own region.
-        let vec_ty = arena.builtin(BuiltinId::Vec, 7, &[i32_ty]).expect("interns");
+        let vec_ty = arena
+            .builtin(BuiltinId::Vec, 7, &[i32_ty])
+            .expect("interns");
         let mut seen: Option<RegionId> = None;
         collect_regions(vec_ty, &arena, &mut |region| seen = Some(region));
         assert_eq!(seen, Some(7));
@@ -428,7 +428,13 @@ mod tests {
         let span = span();
         assert!(
             check_signature(
-                &arena, &[param], tied, &SigLifetimes::new(), &interner, span, &mut diags
+                &arena,
+                &[param],
+                tied,
+                &SigLifetimes::new(),
+                &interner,
+                span,
+                &mut diags
             )
             .is_ok()
         );
@@ -457,8 +463,16 @@ mod tests {
             ..SigLifetimes::new()
         };
         assert!(
-            check_signature(&arena, &[param], untied, &lifetimes, &interner, span, &mut diags)
-                .is_err()
+            check_signature(
+                &arena,
+                &[param],
+                untied,
+                &lifetimes,
+                &interner,
+                span,
+                &mut diags
+            )
+            .is_err()
         );
         assert!(diags.has_errors());
     }
@@ -501,7 +515,13 @@ mod tests {
         };
         assert!(
             check_signature(
-                &arena, &[first, second], out, &ambiguous, &interner, span, &mut diags
+                &arena,
+                &[first, second],
+                out,
+                &ambiguous,
+                &interner,
+                span,
+                &mut diags
             )
             .is_err()
         );
@@ -510,8 +530,16 @@ mod tests {
             ..SigLifetimes::new()
         };
         assert!(
-            check_signature(&arena, &[first], out, &undeclared, &interner, span, &mut diags)
-                .is_err()
+            check_signature(
+                &arena,
+                &[first],
+                out,
+                &undeclared,
+                &interner,
+                span,
+                &mut diags
+            )
+            .is_err()
         );
         assert_eq!(diags.len(), 2);
     }

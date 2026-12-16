@@ -113,10 +113,7 @@ const BUILTIN_PATHS: [(&str, BuiltinId); 17] = [
     ("core::alloc::Layout", BuiltinId::Layout),
     ("core::alloc::Allocation", BuiltinId::Allocation),
     ("core::alloc::AllocError", BuiltinId::AllocError),
-    (
-        "core::alloc::SystemAllocator",
-        BuiltinId::SystemAllocator,
-    ),
+    ("core::alloc::SystemAllocator", BuiltinId::SystemAllocator),
     ("core::marker::Send", BuiltinId::Send),
     ("core::marker::Sync", BuiltinId::Sync),
     ("core::marker::Copy", BuiltinId::Copy),
@@ -330,14 +327,12 @@ impl BuiltinRegistry {
             mask: TABLE_SLOTS - 1,
         };
         for _ in 0..TABLE_SLOTS {
-            registry
-                .slots
-                .try_push(TableSlot {
-                    hash: 0,
-                    entry: EMPTY_SLOT,
-                })?;
+            registry.slots.try_push(TableSlot {
+                hash: 0,
+                entry: EMPTY_SLOT,
+            })?;
         }
-        for &(path, id) in BUILTIN_PATHS.iter() {
+        for &(path, id) in &BUILTIN_PATHS {
             registry.register(path, id)?;
         }
         Ok(registry)
@@ -363,8 +358,9 @@ impl BuiltinRegistry {
             hash,
             id,
         };
+        let hash = entry.hash;
         let ordinal = self.entries.try_push(entry)?;
-        self.insert_slot(entry.hash, ordinal.position());
+        self.insert_slot(hash, ordinal.position());
         Ok(())
     }
 
@@ -593,7 +589,9 @@ fn fnv_byte(hash: u64, byte: u8) -> u64 {
 
 /// Folds a byte run into an FNV-1a state.
 fn fnv_bytes(hash: u64, bytes: &[u8]) -> u64 {
-    bytes.iter().fold(hash, |state, &byte| fnv_byte(state, byte))
+    bytes
+        .iter()
+        .fold(hash, |state, &byte| fnv_byte(state, byte))
 }
 
 /// Folds one path segment into a path hash.
@@ -625,10 +623,7 @@ pub fn is_allocator_trait(id: BuiltinId) -> bool {
 /// the compiler. Users cannot implement them manually.
 #[must_use]
 pub fn is_marker_trait(id: BuiltinId) -> bool {
-    matches!(
-        id,
-        BuiltinId::Send | BuiltinId::Sync | BuiltinId::Copy
-    )
+    matches!(id, BuiltinId::Send | BuiltinId::Sync | BuiltinId::Copy)
 }
 
 /// Reports whether a builtin is the `Display` formatting trait.
@@ -652,11 +647,15 @@ pub fn is_builtin_function(id: BuiltinId) -> bool {
     matches!(id, BuiltinId::Println | BuiltinId::FormatIn)
 }
 
+// The interner field holds no diagnostic value; the count and slot
+// size describe the registry completely for debugging.
+#[allow(clippy::missing_fields_in_debug)]
 impl fmt::Debug for BuiltinRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BuiltinRegistry")
             .field("paths", &self.entries.len())
             .field("slots", &TABLE_SLOTS)
+            .field("interner", &"session")
             .finish()
     }
 }

@@ -975,7 +975,7 @@ impl<'a> Lexer<'a> {
                         .checked_mul(u128::from(radix))
                         .and_then(|scaled| scaled.checked_add(u128::from(digit)))
                     {
-                        value = sum
+                        value = sum;
                     } else {
                         value = u128::MAX;
                         overflow = true;

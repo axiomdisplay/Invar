@@ -319,15 +319,14 @@ impl<'a> Program<'a> {
     /// Returns [`ArenaError`] when the root allocation fails.
     pub fn new(interner: &'a Interner) -> Result<Self, ArenaError> {
         let mut modules = Arena::new();
-        let mut symbols = Arena::new();
-        let mut def_runs = Arena::new();
-        let mut import_runs = Arena::new();
-        let mut child_runs = Arena::new();
+        let symbols = Arena::new();
+        let def_runs = Arena::new();
+        let import_runs = Arena::new();
+        let child_runs = Arena::new();
         let empty_symbols = List::<Symbol>::from_positions(symbols.next_index(), 0);
         let empty_items = List::<DefId>::from_positions(def_runs.next_index(), 0);
         let empty_imports = List::<Index<ImportEntry>>::from_positions(import_runs.next_index(), 0);
-        let empty_children =
-            List::<(Symbol, ModuleId)>::from_positions(child_runs.next_index(), 0);
+        let empty_children = List::<(Symbol, ModuleId)>::from_positions(child_runs.next_index(), 0);
         let root = modules.try_push(ModuleData {
             path: empty_symbols,
             file: None,
@@ -427,9 +426,7 @@ impl<'a> Program<'a> {
         let data = self.module_data(module)?;
         self.import_runs
             .iter_list(data.imports)
-            .find_map(|(_, &index)| {
-                self.imports.get(index).filter(|entry| entry.name == name)
-            })
+            .find_map(|(_, &index)| self.imports.get(index).filter(|entry| entry.name == name))
             .copied()
     }
 
@@ -715,10 +712,11 @@ impl Walk<'_, '_> {
             return Ok(Full::Item(def));
         }
         let is_enum = matches!(data.kind, DefKind::Enum { .. });
-        if is_enum && rest.len() == 1 {
-            if let Some(index) = self.program.variant_ordinal(def, rest[0]) {
-                return Ok(Full::Variant { adt: def, index });
-            }
+        if is_enum
+            && rest.len() == 1
+            && let Some(index) = self.program.variant_ordinal(def, rest[0])
+        {
+            return Ok(Full::Variant { adt: def, index });
         }
         Err(self.report_unresolved(diags))
     }
@@ -750,10 +748,7 @@ impl Walk<'_, '_> {
                     diags,
                     304,
                     self.span,
-                    format_args!(
-                        "`{}` is private to its module",
-                        self.program.name(head)
-                    ),
+                    format_args!("`{}` is private to its module", self.program.name(head)),
                 )?;
                 return Err(Reported);
             }
@@ -857,16 +852,16 @@ pub fn finish_imports(
             .map_or(empty, |data| data.imports);
         let mut indices = RunBuffer::new(Index::<ImportEntry>::from_position(0));
         for (_, &index) in program.import_runs.iter_list(imports) {
-            if let Some(entry) = program.imports.get(index) {
-                if !indices.push(index) {
-                    return Err(arena_failed(
-                        diags,
-                        entry.span,
-                        ArenaError::CapacityExceeded {
-                            limit: module_entry_limit(),
-                        },
-                    ));
-                }
+            if let Some(entry) = program.imports.get(index)
+                && !indices.push(index)
+            {
+                return Err(arena_failed(
+                    diags,
+                    entry.span,
+                    ArenaError::CapacityExceeded {
+                        limit: module_entry_limit(),
+                    },
+                ));
             }
         }
         for &index in indices.as_slice() {
@@ -884,14 +879,7 @@ pub fn finish_imports(
                 )?;
                 return Err(Reported);
             };
-            let outcome = resolve_full(
-                program,
-                registry,
-                module,
-                buffer.as_slice(),
-                span,
-                diags,
-            )?;
+            let outcome = resolve_full(program, registry, module, buffer.as_slice(), span, diags)?;
             let target = match outcome {
                 Full::Item(def) => ImportTarget::Item(def),
                 Full::Variant { adt, index } => ImportTarget::Variant { adt, index },
@@ -985,16 +973,16 @@ fn resolve_full(
         return Err(walk.report_unresolved(diags));
     };
     if rest.is_empty() {
-        if let Some(entry) = program.import_binding(from_module, first) {
-            if let Some(target) = entry.target {
-                return Ok(match target {
-                    ImportTarget::Item(def) => Full::Item(def),
-                    ImportTarget::Variant { adt, index } => Full::Variant { adt, index },
-                    ImportTarget::Builtin(id) => Full::Builtin(id),
-                    ImportTarget::Module(module) => Full::Module(module),
-                    ImportTarget::Namespace => Full::Namespace,
-                });
-            }
+        if let Some(entry) = program.import_binding(from_module, first)
+            && let Some(target) = entry.target
+        {
+            return Ok(match target {
+                ImportTarget::Item(def) => Full::Item(def),
+                ImportTarget::Variant { adt, index } => Full::Variant { adt, index },
+                ImportTarget::Builtin(id) => Full::Builtin(id),
+                ImportTarget::Module(module) => Full::Module(module),
+                ImportTarget::Namespace => Full::Namespace,
+            });
         }
         if let Some(def) = program.def_in_module(from_module, first) {
             return Ok(Full::Item(def));
@@ -1008,28 +996,28 @@ fn resolve_full(
         full: segments,
         span,
     };
-    if let Some(entry) = program.import_binding(from_module, first) {
-        if let Some(target) = entry.target {
-            return match target {
-                ImportTarget::Item(def) => walk.finish_item(diags, def, rest),
-                ImportTarget::Module(module) => walk.walk_module(diags, module, rest),
-                ImportTarget::Builtin(_) | ImportTarget::Variant { .. } => {
-                    Err(walk.report_unresolved(diags))
+    if let Some(entry) = program.import_binding(from_module, first)
+        && let Some(target) = entry.target
+    {
+        return match target {
+            ImportTarget::Item(def) => walk.finish_item(diags, def, rest),
+            ImportTarget::Module(module) => walk.walk_module(diags, module, rest),
+            ImportTarget::Builtin(_) | ImportTarget::Variant { .. } => {
+                Err(walk.report_unresolved(diags))
+            }
+            ImportTarget::Namespace => {
+                let Some(mut buffer) = program.run_path_buf(entry.path) else {
+                    return Err(walk.report_unresolved(diags));
+                };
+                for &symbol in rest {
+                    buffer.push(symbol);
                 }
-                ImportTarget::Namespace => {
-                    let Some(mut buffer) = program.run_path_buf(entry.path) else {
-                        return Err(walk.report_unresolved(diags));
-                    };
-                    for &symbol in rest {
-                        buffer.push(symbol);
-                    }
-                    if buffer.overflowed() {
-                        return Err(walk.report_unresolved(diags));
-                    }
-                    walk.builtin_or_namespace(diags, buffer.as_slice())
+                if buffer.overflowed() {
+                    return Err(walk.report_unresolved(diags));
                 }
-            };
-        }
+                walk.builtin_or_namespace(diags, buffer.as_slice())
+            }
+        };
     }
     if let Some(def) = program.def_in_module(from_module, first) {
         return walk.finish_item(diags, def, rest);
@@ -1070,99 +1058,97 @@ fn register_module(
     }
     let total = path.len();
     let mut current = program.root_module();
-    for (position, &segment) in ast.module_symbols.iter_list(path).enumerate() {
-        let last = u32::try_from(position).map_or(false, |position| position + 1 == total);
-        match program.child_module(current, segment) {
-            Some(child) => {
-                current = child;
-                if last {
-                    let already_owned = program
-                        .module_data(current)
-                        .is_some_and(|data| data.file.is_some());
-                    if already_owned {
-                        let run = program
-                            .module_data(current)
-                            .map_or(path, |data| data.path);
-                        emit(
-                            diags,
-                            301,
-                            Span::point(file, 0),
-                            format_args!(
-                                "module `{}` is declared by another file",
-                                RunText::new(program, run, ".")
-                            ),
-                        )?;
-                        return Err(Reported);
-                    }
-                    if let Some(data) = program.module_data_mut(current) {
-                        data.file = Some(file);
-                    }
-                }
-            }
-            None => {
-                let parent = program.module_path_buf(current);
-                if parent
-                    .as_ref()
-                    .is_some_and(|buffer| buffer.as_slice().len() >= MAX_PATH_SEGMENTS)
-                {
-                    return Err(arena_failed(
-                        diags,
-                        Span::point(file, 0),
-                        ArenaError::CapacityExceeded {
-                            limit: path_segment_limit(),
-                        },
-                    ));
-                }
-                let start = program.symbols.next_index();
-                let mut count = 0u32;
-                if let Some(parent_path) = parent {
-                    for &symbol in parent_path.as_slice() {
-                        program
-                            .symbols
-                            .try_push(symbol)
-                            .map_err(|error| arena_failed(diags, Span::point(file, 0), error))?;
-                        count += 1;
-                    }
-                }
-                program
-                    .symbols
-                    .try_push(segment)
-                    .map_err(|error| arena_failed(diags, Span::point(file, 0), error))?;
-                count += 1;
-                let empty_items = List::<DefId>::from_positions(program.def_runs.next_index(), 0);
-                let empty_imports =
-                    List::<Index<ImportEntry>>::from_positions(program.import_runs.next_index(), 0);
-                let empty_children =
-                    List::<(Symbol, ModuleId)>::from_positions(program.child_runs.next_index(), 0);
-                let child = program
-                    .modules
-                    .try_push(ModuleData {
-                        path: List::from_positions(start, count),
-                        file: if last { Some(file) } else { None },
-                        items: empty_items,
-                        imports: empty_imports,
-                        children: empty_children,
-                    })
-                    .map_err(|error| arena_failed(diags, Span::point(file, 0), error))?;
-                let child_id = child.position();
-                let no_children =
-                    List::<(Symbol, ModuleId)>::from_positions(program.child_runs.next_index(), 0);
-                let existing = program
+    for (position, (_, segment)) in ast.module_symbols.iter_list(path).enumerate() {
+        let last = u32::try_from(position).is_ok_and(|position| position + 1 == total);
+        if let Some(child) = program.child_module(current, *segment) {
+            current = child;
+            if last {
+                let already_owned = program
                     .module_data(current)
-                    .map_or(no_children, |data| data.children);
-                let children = append_run(&mut program.child_runs, existing, (segment, child_id))
-                    .map_err(|error| arena_failed(diags, Span::point(file, 0), error))?;
-                if let Some(data) = program.module_data_mut(current) {
-                    data.children = children;
+                    .is_some_and(|data| data.file.is_some());
+                if already_owned {
+                    let run = program.module_data(current).map_or(path, |data| data.path);
+                    emit(
+                        diags,
+                        301,
+                        Span::point(file, 0),
+                        format_args!(
+                            "module `{}` is declared by another file",
+                            RunText::new(program, run, ".")
+                        ),
+                    )?;
+                    return Err(Reported);
                 }
-                current = child_id;
+                if let Some(data) = program.module_data_mut(current) {
+                    data.file = Some(file);
+                }
             }
+        } else {
+            let parent = program.module_path_buf(current);
+            if parent
+                .as_ref()
+                .is_some_and(|buffer| buffer.as_slice().len() >= MAX_PATH_SEGMENTS)
+            {
+                return Err(arena_failed(
+                    diags,
+                    Span::point(file, 0),
+                    ArenaError::CapacityExceeded {
+                        limit: path_segment_limit(),
+                    },
+                ));
+            }
+            let start = program.symbols.next_index();
+            let mut count = 0u32;
+            if let Some(parent_path) = parent {
+                for &symbol in parent_path.as_slice() {
+                    program
+                        .symbols
+                        .try_push(symbol)
+                        .map_err(|error| arena_failed(diags, Span::point(file, 0), error))?;
+                    count += 1;
+                }
+            }
+            program
+                .symbols
+                .try_push(*segment)
+                .map_err(|error| arena_failed(diags, Span::point(file, 0), error))?;
+            count += 1;
+            let empty_items = List::<DefId>::from_positions(program.def_runs.next_index(), 0);
+            let empty_imports =
+                List::<Index<ImportEntry>>::from_positions(program.import_runs.next_index(), 0);
+            let empty_children =
+                List::<(Symbol, ModuleId)>::from_positions(program.child_runs.next_index(), 0);
+            let child = program
+                .modules
+                .try_push(ModuleData {
+                    path: List::from_positions(start, count),
+                    file: if last { Some(file) } else { None },
+                    items: empty_items,
+                    imports: empty_imports,
+                    children: empty_children,
+                })
+                .map_err(|error| arena_failed(diags, Span::point(file, 0), error))?;
+            let child_id = child.position();
+            let no_children =
+                List::<(Symbol, ModuleId)>::from_positions(program.child_runs.next_index(), 0);
+            let existing = program
+                .module_data(current)
+                .map_or(no_children, |data| data.children);
+            let children = append_run(&mut program.child_runs, existing, (*segment, child_id))
+                .map_err(|error| arena_failed(diags, Span::point(file, 0), error))?;
+            if let Some(data) = program.module_data_mut(current) {
+                data.children = children;
+            }
+            current = child_id;
         }
     }
     Ok(current)
 }
 
 /// Registers the items of one file.
+// The item walk mirrors the declaration vocabulary in one place; each
+// branch is a short table entry, so the length is deliberate.
+#[allow(clippy::too_many_lines)]
 fn register_items(
     program: &mut Program<'_>,
     file: FileId,
@@ -1602,11 +1588,11 @@ impl<'p, 'a> SliceText<'p, 'a> {
 
 impl fmt::Display for SliceText<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (position, &symbol) in self.symbols.iter().enumerate() {
+        for (position, symbol) in self.symbols.iter().enumerate() {
             if position > 0 {
                 f.write_str("::")?;
             }
-            f.write_str(self.program.name(symbol))?;
+            f.write_str(self.program.name(*symbol))?;
         }
         Ok(())
     }
@@ -1636,16 +1622,15 @@ impl<'p, 'a> RunText<'p, 'a> {
 
 impl fmt::Display for RunText<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (position, &symbol) in self.program.symbols.iter_list(self.run).enumerate() {
+        for (position, (_, symbol)) in self.program.symbols.iter_list(self.run).enumerate() {
             if position > 0 {
                 f.write_str(self.separator)?;
             }
-            f.write_str(self.program.name(symbol))?;
+            f.write_str(self.program.name(*symbol))?;
         }
         Ok(())
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -1706,13 +1691,28 @@ mod tests {
         )
     }
 
+    /// Interns every path name a test will query, before the program
+    /// borrows the interner for its lifetime.
+    fn preintern(interner: &mut Interner, names: &[&str]) {
+        for name in names {
+            interner
+                .intern(name)
+                .expect("interning a test name succeeds");
+        }
+    }
+
     /// Returns the symbol of a name that the sources interned.
     fn sym(interner: &Interner, name: &str) -> Symbol {
-        interner.lookup(name).expect("the sources interned the name")
+        interner
+            .lookup(name)
+            .expect("the sources interned the name")
     }
 
     /// Builds the segment slice for a path of at most eight names.
     fn segments(interner: &Interner, names: &[&str]) -> ([Symbol; 8], usize) {
+        if names.is_empty() {
+            return ([Symbol::from_ordinal(0); 8], 0);
+        }
         let first = sym(interner, names[0]);
         let mut buffer = [first; 8];
         for (position, name) in names.iter().enumerate() {
@@ -1750,21 +1750,22 @@ mod tests {
         );
         let registry = BuiltinRegistry::new().expect("registry builds");
         let mut program = Program::new(&interner).expect("program builds");
-        let app = resolve(&mut program, &registry, &first, &mut diags)
-            .expect("first file resolves");
-        let net = resolve(&mut program, &registry, &second, &mut diags)
-            .expect("second file resolves");
+        let app =
+            resolve(&mut program, &registry, &first, &mut diags).expect("first file resolves");
+        let net =
+            resolve(&mut program, &registry, &second, &mut diags).expect("second file resolves");
         assert_eq!(program.root_module(), 0);
         assert_eq!(program.module_count(), 3);
         assert_ne!(app, net);
-        assert!(program.def_in_module(app, sym(&interner, "helper")).is_some());
+        assert!(
+            program
+                .def_in_module(app, sym(&interner, "helper"))
+                .is_some()
+        );
         let limit = program
             .def_in_module(app, sym(&interner, "LIMIT"))
             .expect("constant registers");
-        assert_eq!(
-            program.def(limit).map(|data| data.module),
-            Some(app)
-        );
+        assert_eq!(program.def(limit).map(|data| data.module), Some(app));
         assert!(program.def_in_module(net, sym(&interner, "deep")).is_some());
         assert!(program.def_in_module(app, sym(&interner, "deep")).is_none());
         assert_eq!(program.name(sym(&interner, "helper")), "helper");
@@ -1792,8 +1793,7 @@ mod tests {
         );
         let registry = BuiltinRegistry::new().expect("registry builds");
         let mut program = Program::new(&interner).expect("program builds");
-        resolve(&mut program, &registry, &first, &mut diags)
-            .expect("first file resolves");
+        resolve(&mut program, &registry, &first, &mut diags).expect("first file resolves");
         let outcome = resolve(&mut program, &registry, &second, &mut diags);
         assert!(outcome.is_err());
         assert!(diags.has_errors());
@@ -1825,12 +1825,14 @@ mod tests {
         );
         let registry = BuiltinRegistry::new().expect("registry builds");
         let mut program = Program::new(&interner).expect("program builds");
-        resolve(&mut program, &registry, &short, &mut diags)
-            .expect("short file resolves");
-        let deep = resolve(&mut program, &registry, &long, &mut diags)
-            .expect("long file resolves");
+        resolve(&mut program, &registry, &short, &mut diags).expect("short file resolves");
+        let deep = resolve(&mut program, &registry, &long, &mut diags).expect("long file resolves");
         assert_eq!(program.module_count(), 4);
-        assert!(program.def_in_module(deep, sym(&interner, "long")).is_some());
+        assert!(
+            program
+                .def_in_module(deep, sym(&interner, "long"))
+                .is_some()
+        );
         assert!(!diags.has_errors());
     }
 
@@ -1856,10 +1858,9 @@ mod tests {
         );
         let registry = BuiltinRegistry::new().expect("registry builds");
         let mut program = Program::new(&interner).expect("program builds");
-        let lib_module = resolve(&mut program, &registry, &library, &mut diags)
-            .expect("library resolves");
-        let app_module = resolve(&mut program, &registry, &app, &mut diags)
-            .expect("app resolves");
+        let lib_module =
+            resolve(&mut program, &registry, &library, &mut diags).expect("library resolves");
+        let app_module = resolve(&mut program, &registry, &app, &mut diags).expect("app resolves");
         finish_imports(&mut program, &registry, &mut diags).expect("imports resolve");
         let outcome = resolve_names(
             &interner,
@@ -1899,10 +1900,9 @@ mod tests {
         );
         let registry = BuiltinRegistry::new().expect("registry builds");
         let mut program = Program::new(&interner).expect("program builds");
-        let lib_module = resolve(&mut program, &registry, &library, &mut diags)
-            .expect("library resolves");
-        let app_module = resolve(&mut program, &registry, &app, &mut diags)
-            .expect("app resolves");
+        let lib_module =
+            resolve(&mut program, &registry, &library, &mut diags).expect("library resolves");
+        let app_module = resolve(&mut program, &registry, &app, &mut diags).expect("app resolves");
         finish_imports(&mut program, &registry, &mut diags).expect("imports resolve");
         for (bound, target) in [("a", "alpha"), ("beta", "beta"), ("h", "helper")] {
             let outcome = resolve_names(
@@ -1944,10 +1944,9 @@ mod tests {
         );
         let registry = BuiltinRegistry::new().expect("registry builds");
         let mut program = Program::new(&interner).expect("program builds");
-        let lib_module = resolve(&mut program, &registry, &library, &mut diags)
-            .expect("library resolves");
-        let app_module = resolve(&mut program, &registry, &app, &mut diags)
-            .expect("app resolves");
+        let lib_module =
+            resolve(&mut program, &registry, &library, &mut diags).expect("library resolves");
+        let app_module = resolve(&mut program, &registry, &app, &mut diags).expect("app resolves");
         finish_imports(&mut program, &registry, &mut diags).expect("imports resolve");
         let status = program
             .def_in_module(lib_module, sym(&interner, "Status"))
@@ -1962,7 +1961,13 @@ mod tests {
             &mut diags,
         )
         .expect("variant resolves");
-        assert_eq!(outcome, Res::Variant { adt: status, index: 1 });
+        assert_eq!(
+            outcome,
+            Res::Variant {
+                adt: status,
+                index: 1
+            }
+        );
         let outcome = resolve_names(
             &interner,
             &program,
@@ -1973,7 +1978,13 @@ mod tests {
             &mut diags,
         )
         .expect("variant binding resolves");
-        assert_eq!(outcome, Res::Variant { adt: status, index: 0 });
+        assert_eq!(
+            outcome,
+            Res::Variant {
+                adt: status,
+                index: 0
+            }
+        );
     }
 
     /// Duplicate names in one module are rejected, both between items
@@ -2014,8 +2025,7 @@ mod tests {
             "mod app;\nuse lib::g;\nfn g() -> i32 { 1 }\n",
         );
         let mut program = Program::new(&interner).expect("program builds");
-        resolve(&mut program, &registry, &library, &mut diags)
-            .expect("library resolves");
+        resolve(&mut program, &registry, &library, &mut diags).expect("library resolves");
         let outcome = resolve(&mut program, &registry, &app, &mut diags);
         assert!(outcome.is_err());
         assert!(rendered(&diags, &sources).contains("error[IVE303]"));
@@ -2044,10 +2054,8 @@ mod tests {
         );
         let registry = BuiltinRegistry::new().expect("registry builds");
         let mut program = Program::new(&interner).expect("program builds");
-        resolve(&mut program, &registry, &library, &mut diags)
-            .expect("library resolves");
-        let app_module = resolve(&mut program, &registry, &app, &mut diags)
-            .expect("app resolves");
+        resolve(&mut program, &registry, &library, &mut diags).expect("library resolves");
+        let app_module = resolve(&mut program, &registry, &app, &mut diags).expect("app resolves");
         let outcome = finish_imports(&mut program, &registry, &mut diags);
         assert!(outcome.is_err());
         let text = rendered(&diags, &sources);
@@ -2063,7 +2071,10 @@ mod tests {
             &mut diags,
         );
         assert!(outcome.is_err());
-        assert_eq!(rendered(&diags, &sources).matches("error[IVE304]").count(), 2);
+        assert_eq!(
+            rendered(&diags, &sources).matches("error[IVE304]").count(),
+            2
+        );
     }
 
     /// Public and crate visible items import across modules, and
@@ -2089,10 +2100,9 @@ mod tests {
         );
         let registry = BuiltinRegistry::new().expect("registry builds");
         let mut program = Program::new(&interner).expect("program builds");
-        let lib_module = resolve(&mut program, &registry, &library, &mut diags)
-            .expect("library resolves");
-        let app_module = resolve(&mut program, &registry, &app, &mut diags)
-            .expect("app resolves");
+        let lib_module =
+            resolve(&mut program, &registry, &library, &mut diags).expect("library resolves");
+        let app_module = resolve(&mut program, &registry, &app, &mut diags).expect("app resolves");
         finish_imports(&mut program, &registry, &mut diags).expect("imports resolve");
         for name in ["open", "shared"] {
             let outcome = resolve_names(
@@ -2135,9 +2145,21 @@ mod tests {
             "mod app;\nfn main() -> i32 { 0 }\n",
         );
         let registry = BuiltinRegistry::new().expect("registry builds");
+        preintern(
+            &mut interner,
+            &[
+                "core",
+                "alloc",
+                "SystemAllocator",
+                "std",
+                "collections",
+                "Vec",
+                "marker",
+                "Copy",
+            ],
+        );
         let mut program = Program::new(&interner).expect("program builds");
-        let app_module = resolve(&mut program, &registry, &app, &mut diags)
-            .expect("app resolves");
+        let app_module = resolve(&mut program, &registry, &app, &mut diags).expect("app resolves");
         let cases = [
             (
                 ["core", "alloc", "SystemAllocator"].as_slice(),
@@ -2148,13 +2170,7 @@ mod tests {
         ];
         for (names, wanted) in cases {
             let outcome = resolve_names(
-                &interner,
-                &program,
-                &registry,
-                app_module,
-                app.file,
-                names,
-                &mut diags,
+                &interner, &program, &registry, app_module, app.file, names, &mut diags,
             )
             .expect("builtin resolves");
             assert_eq!(outcome, Res::Builtin(wanted));
@@ -2176,9 +2192,9 @@ mod tests {
             "mod app;\nuse core::alloc;\nuse std::io;\n",
         );
         let registry = BuiltinRegistry::new().expect("registry builds");
+        preintern(&mut interner, &["SystemAllocator", "println"]);
         let mut program = Program::new(&interner).expect("program builds");
-        let app_module = resolve(&mut program, &registry, &app, &mut diags)
-            .expect("app resolves");
+        let app_module = resolve(&mut program, &registry, &app, &mut diags).expect("app resolves");
         finish_imports(&mut program, &registry, &mut diags).expect("imports resolve");
         let outcome = resolve_names(
             &interner,
@@ -2216,7 +2232,7 @@ mod tests {
             &mut diags,
             &mut sources,
             "std_io.iv",
-            "mod std.io;\nfn note() -> i32 { 0 }\n",
+            "mod std.io;\npub fn note() -> i32 { 0 }\n",
         );
         let app = parse(
             &mut interner,
@@ -2226,11 +2242,10 @@ mod tests {
             "mod app;\nuse std::io;\n",
         );
         let registry = BuiltinRegistry::new().expect("registry builds");
+        preintern(&mut interner, &["println", "Vec"]);
         let mut program = Program::new(&interner).expect("program builds");
-        resolve(&mut program, &registry, &prelude, &mut diags)
-            .expect("prelude resolves");
-        let app_module = resolve(&mut program, &registry, &app, &mut diags)
-            .expect("app resolves");
+        resolve(&mut program, &registry, &prelude, &mut diags).expect("prelude resolves");
+        let app_module = resolve(&mut program, &registry, &app, &mut diags).expect("app resolves");
         finish_imports(&mut program, &registry, &mut diags).expect("imports resolve");
         let outcome = resolve_names(
             &interner,
@@ -2282,9 +2297,9 @@ mod tests {
             "mod app;\nenum Status { Idle, Active }\n",
         );
         let registry = BuiltinRegistry::new().expect("registry builds");
+        preintern(&mut interner, &["Active", "Bogus"]);
         let mut program = Program::new(&interner).expect("program builds");
-        let app_module = resolve(&mut program, &registry, &app, &mut diags)
-            .expect("app resolves");
+        let app_module = resolve(&mut program, &registry, &app, &mut diags).expect("app resolves");
         let status = program
             .def_in_module(app_module, sym(&interner, "Status"))
             .expect("enum registers");
@@ -2298,7 +2313,13 @@ mod tests {
             &mut diags,
         )
         .expect("variant resolves");
-        assert_eq!(outcome, Res::Variant { adt: status, index: 0 });
+        assert_eq!(
+            outcome,
+            Res::Variant {
+                adt: status,
+                index: 0
+            }
+        );
         let outcome = resolve_names(
             &interner,
             &program,
@@ -2309,7 +2330,13 @@ mod tests {
             &mut diags,
         )
         .expect("variant resolves");
-        assert_eq!(outcome, Res::Variant { adt: status, index: 1 });
+        assert_eq!(
+            outcome,
+            Res::Variant {
+                adt: status,
+                index: 1
+            }
+        );
         let outcome = resolve_names(
             &interner,
             &program,
@@ -2338,9 +2365,9 @@ mod tests {
             "mod app;\nfn main() -> i32 { 0 }\n",
         );
         let registry = BuiltinRegistry::new().expect("registry builds");
+        preintern(&mut interner, &["no", "such", "path", "undefined", "left"]);
         let mut program = Program::new(&interner).expect("program builds");
-        let app_module = resolve(&mut program, &registry, &app, &mut diags)
-            .expect("app resolves");
+        let app_module = resolve(&mut program, &registry, &app, &mut diags).expect("app resolves");
         let outcome = resolve_names(
             &interner,
             &program,
@@ -2418,12 +2445,15 @@ mod tests {
         );
         let registry = BuiltinRegistry::new().expect("registry builds");
         let mut program = Program::new(&interner).expect("program builds");
-        let app_module = resolve(&mut program, &registry, &app, &mut diags)
-            .expect("app resolves");
+        let app_module = resolve(&mut program, &registry, &app, &mut diags).expect("app resolves");
         let point = program
             .def_in_module(app_module, sym(&interner, "Point"))
             .expect("struct registers");
-        assert!(program.def_in_module(app_module, sym(&interner, "Shape")).is_some());
+        assert!(
+            program
+                .def_in_module(app_module, sym(&interner, "Shape"))
+                .is_some()
+        );
         assert!(matches!(
             program.def(point).map(|data| data.kind),
             Some(DefKind::Struct { .. })
@@ -2436,7 +2466,11 @@ mod tests {
             }
         }
         assert_eq!(impls, 1);
-        assert!(program.def_in_module(app_module, sym(&interner, "zero_x")).is_none());
+        assert!(
+            program
+                .def_in_module(app_module, sym(&interner, "zero_x"))
+                .is_none()
+        );
         assert!(!diags.has_errors());
     }
 }
