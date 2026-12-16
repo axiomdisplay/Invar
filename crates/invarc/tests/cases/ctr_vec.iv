@@ -1,0 +1,19 @@
+module ctr_vec;
+
+use std::io;
+use core::option::Option;
+
+fn main() -> i32 {
+    let heap = SystemAllocator::new();
+    let mut items = Vec::new_in(&heap);
+    let mut index: i32 = 0;
+    while index < 12 {
+        items.try_push(index * index).unwrap();
+        index = index + 1;
+    }
+    match items.get(11) {
+        Option::Some(value) => io::println(*value),
+        Option::None => io::println(0),
+    };
+    0
+}

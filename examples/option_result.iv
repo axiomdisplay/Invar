@@ -1,0 +1,38 @@
+// Demonstrates Option and Result handling with the ? operator and with
+// explicit matches.
+
+module option_result;
+
+use core::option::Option;
+use core::result::Result;
+use std::io;
+
+fn divide(numerator: i32, denominator: i32) -> Option<i32> {
+    if denominator == 0 {
+        Option::None
+    } else {
+        Option::Some(numerator / denominator)
+    }
+}
+
+fn halve(value: i32) -> Result<i32, i32> {
+    if value % 2 == 0 {
+        Result::Ok(value / 2)
+    } else {
+        Result::Err(value)
+    }
+}
+
+fn main() -> i32 {
+    match divide(10, 4) {
+        Option::Some(value) => io::println(value),
+        Option::None => io::println(0),
+    };
+    let half = halve(84).unwrap();
+    io::println(half);
+    match halve(85) {
+        Result::Ok(value) => io::println(value),
+        Result::Err(value) => io::println(value),
+    };
+    0
+}

@@ -1,0 +1,15 @@
+module ctr_loop_break;
+
+use std::io;
+
+fn main() -> i32 {
+    let mut count: i32 = 0;
+    let result = loop {
+        count = count + 1;
+        if count == 7 {
+            break count * 2;
+        }
+    };
+    io::println(result);
+    0
+}

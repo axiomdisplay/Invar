@@ -1,0 +1,10 @@
+module application;
+
+use std::io;
+
+fn main() -> i32 {
+    let values: [i32; 3] = [10, 20, 30];
+    io::println(values[2]);
+    io::println(values[3]);
+    0
+}

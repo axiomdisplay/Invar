@@ -7,6 +7,8 @@ description = "Compiler stage crate of the Invar compiler"
 repository.workspace = true
 
 [dependencies]
+invar-arena = { path = "../invar-arena" }
+invar-diagnostics = { path = "../invar-diagnostics" }
 
 [lints]
 workspace = true

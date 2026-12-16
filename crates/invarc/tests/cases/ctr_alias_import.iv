@@ -1,0 +1,8 @@
+module ctr_alias_import;
+
+use std::io as output;
+
+fn main() -> i32 {
+    output::println(9);
+    0
+}

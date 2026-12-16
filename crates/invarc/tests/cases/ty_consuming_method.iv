@@ -1,0 +1,22 @@
+module ty_consuming_method;
+
+use std::io;
+
+struct Token {
+    text: String<'_, SystemAllocator>,
+}
+
+impl Token {
+    fn consume(self) -> i32 {
+        io::println(&self.text);
+        0
+    }
+}
+
+fn main() -> i32 {
+    let heap = SystemAllocator::new();
+    let token = Token { text: String::from_str_in("consumed", &heap).unwrap() };
+    let result = (move token).consume();
+    io::println(result);
+    0
+}

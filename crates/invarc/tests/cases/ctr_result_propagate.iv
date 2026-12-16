@@ -1,0 +1,35 @@
+module ctr_result_propagate;
+
+use std::io;
+use core::option::Option;
+use core::result::Result;
+
+fn locate() -> Option<i32> {
+    Option::Some(41)
+}
+
+fn fetch() -> Result<i32, i32> {
+    let value = locate().ok_or(1)?;
+    Result::Ok(value + 1)
+}
+
+fn convert(error: i32) -> i64 {
+    error as i64 * 100
+}
+
+fn failing() -> Result<i32, i32> {
+    Result::Err(7)
+}
+
+fn main() -> i32 {
+    io::println(fetch().unwrap());
+    match fetch().map_err(convert) {
+        Result::Ok(value) => io::println(value),
+        Result::Err(error) => io::println(error),
+    };
+    match failing().map_err(convert) {
+        Result::Ok(value) => io::println(value),
+        Result::Err(error) => io::println(error),
+    };
+    0
+}

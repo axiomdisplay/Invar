@@ -1,0 +1,23 @@
+// Demonstrates shared borrows for reading and exclusive borrows for
+// mutation of the same String binding.
+
+module borrowing;
+
+use std::io;
+
+fn inspect(value: &String<'_, SystemAllocator>) {
+    io::println(value);
+}
+
+fn extend(value: &mut String<'_, SystemAllocator>) {
+    value.push_str(" extended");
+}
+
+fn main() -> i32 {
+    let heap = SystemAllocator::new();
+    let mut text = String::from_str_in("invar", &heap).unwrap();
+    inspect(&text);
+    extend(&mut text);
+    inspect(&text);
+    0
+}

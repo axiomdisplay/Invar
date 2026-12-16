@@ -20,19 +20,50 @@ dependencies = [
 [[package]]
 name = "invar-frontend"
 version = "0.1.0"
+dependencies = [
+ "invar-arena",
+ "invar-diagnostics",
+]
 
 [[package]]
 name = "invar-interp"
 version = "0.1.0"
+dependencies = [
+ "invar-arena",
+ "invar-diagnostics",
+ "invar-frontend",
+ "invar-mir",
+ "invar-semantic",
+]
 
 [[package]]
 name = "invar-mir"
 version = "0.1.0"
+dependencies = [
+ "invar-arena",
+ "invar-diagnostics",
+ "invar-frontend",
+ "invar-semantic",
+]
 
 [[package]]
 name = "invar-semantic"
 version = "0.1.0"
+dependencies = [
+ "invar-arena",
+ "invar-diagnostics",
+ "invar-frontend",
+]
 
 [[package]]
 name = "invarc"
 version = "0.1.0"
+dependencies = [
+ "invar-arena",
+ "invar-backend",
+ "invar-diagnostics",
+ "invar-frontend",
+ "invar-interp",
+ "invar-mir",
+ "invar-semantic",
+]

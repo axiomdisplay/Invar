@@ -1,0 +1,16 @@
+module ctr_if_while;
+
+use std::io;
+
+fn main() -> i32 {
+    let value = if 3 < 5 { 10 } else { 20 };
+    let mut total: i32 = 0;
+    let mut counter: i32 = 0;
+    while counter < 5 {
+        total = total + counter;
+        counter = counter + 1;
+    }
+    io::println(value);
+    io::println(total);
+    0
+}

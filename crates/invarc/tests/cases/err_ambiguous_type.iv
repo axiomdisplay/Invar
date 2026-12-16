@@ -1,0 +1,8 @@
+module err_ambiguous_type;
+
+use core::option::Option;
+
+fn main() -> i32 {
+    let maybe = Option::None;
+    0
+}

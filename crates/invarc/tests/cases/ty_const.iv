@@ -1,0 +1,12 @@
+module ty_const;
+
+use std::io;
+
+const MAX_SCORE: i32 = 100;
+const OFFSET: i32 = 7;
+
+fn main() -> i32 {
+    io::println(MAX_SCORE);
+    io::println(MAX_SCORE + OFFSET);
+    0
+}

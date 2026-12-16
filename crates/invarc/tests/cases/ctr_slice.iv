@@ -1,0 +1,11 @@
+module ctr_slice;
+
+use std::io;
+
+fn main() -> i32 {
+    let values: [i32; 4] = [10, 20, 30, 40];
+    let slice: &[i32] = &values;
+    io::println(slice[1]);
+    io::println(slice[3]);
+    0
+}

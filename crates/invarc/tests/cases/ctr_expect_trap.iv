@@ -1,0 +1,12 @@
+module ctr_expect_trap;
+
+use core::option::Option;
+
+fn fetch() -> Option<i32> {
+    Option::None
+}
+
+fn main() -> i32 {
+    let value = fetch().expect("value missing");
+    0
+}

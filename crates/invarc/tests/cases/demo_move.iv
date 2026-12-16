@@ -1,0 +1,18 @@
+module application;
+
+use core::fmt::Display;
+use std::io;
+
+fn announce(text: String<'_, SystemAllocator>) {
+    io::println(text.display());
+}
+
+fn main() -> i32 {
+    let heap = SystemAllocator::new();
+    let message = String::from_str_in("owned", &heap).unwrap();
+    announce(move message);
+    let later = String::from_str_in("transferred", &heap).unwrap();
+    let moved = move later;
+    io::println(moved.display());
+    0
+}

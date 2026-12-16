@@ -1,0 +1,32 @@
+module application;
+
+use core::option::Option;
+use core::result::Result;
+use std::io;
+
+fn divide(numerator: i32, denominator: i32) -> Result<i32, i32> {
+    if denominator == 0 {
+        Result::Err(100)
+    } else {
+        Result::Ok(numerator / denominator)
+    }
+}
+
+fn halved(value: i32) -> Result<i32, i32> {
+    let half = divide(value, 2)?;
+    Result::Ok(half)
+}
+
+fn main() -> i32 {
+    match halved(10) {
+        Result::Ok(value) => io::println(value),
+        Result::Err(_) => io::println(0),
+    }
+    let outcome = divide(10, 0);
+    io::println(outcome.is_err());
+    match outcome.ok() {
+        Option::Some(value) => io::println(value),
+        Option::None => io::println(1),
+    }
+    0
+}

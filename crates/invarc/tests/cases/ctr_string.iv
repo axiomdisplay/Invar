@@ -1,0 +1,14 @@
+module ctr_string;
+
+use std::io;
+
+fn main() -> i32 {
+    let heap = SystemAllocator::new();
+    let mut text = String::from_str_in("Invar", &heap).unwrap();
+    {
+        let handle = &mut text;
+        handle.push_str(" language");
+    }
+    io::println(&text);
+    0
+}

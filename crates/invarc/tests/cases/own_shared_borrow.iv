@@ -1,0 +1,15 @@
+module own_shared_borrow;
+
+use std::io;
+
+fn inspect(value: &String<'_, SystemAllocator>) {
+    io::println(value);
+}
+
+fn main() -> i32 {
+    let heap = SystemAllocator::new();
+    let name = String::from_str_in("Invar", &heap).unwrap();
+    inspect(&name);
+    inspect(&name);
+    0
+}

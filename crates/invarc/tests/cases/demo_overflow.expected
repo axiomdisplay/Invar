@@ -1,0 +1,2 @@
+stdout:
+trap: integer-overflow

@@ -1,0 +1,9 @@
+// Standard boxed ownership module of the Invar language.
+//
+// This file is part of the prelude that the compiler driver compiles
+// before every user program. The allocator borrowed owned pointer type
+// `Box` and its construction operation are compiler builtins. This
+// module declares the `std.boxed` namespace so that programs can import
+// boxed ownership facilities by module.
+
+module std.boxed;

@@ -1,0 +1,13 @@
+module err_move_while_borrowed;
+
+use std::io;
+
+fn main() -> i32 {
+    let heap = SystemAllocator::new();
+    let text = String::from_str_in("data", &heap).unwrap();
+    let observer = &text;
+    let taken = move text;
+    io::println(observer);
+    io::println(&taken);
+    0
+}

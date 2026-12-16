@@ -1,0 +1,31 @@
+module application;
+
+use std::io;
+
+struct Counter {
+    step: i32,
+    count: i32,
+}
+
+impl Counter {
+    fn new(step: i32) -> Counter {
+        Counter { step: step, count: 0 }
+    }
+
+    fn advance(&mut self) {
+        self.count += self.step;
+    }
+
+    fn value(&self) -> i32 {
+        self.count
+    }
+}
+
+fn main() -> i32 {
+    let mut counter = Counter::new(5);
+    counter.advance();
+    counter.advance();
+    counter.advance();
+    io::println(counter.value());
+    0
+}

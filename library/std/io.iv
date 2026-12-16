@@ -1,0 +1,10 @@
+// Standard input and output module of the Invar language.
+//
+// This file is part of the prelude that the compiler driver compiles
+// before every user program. The printing and formatting operations are
+// compiler builtins: `println` writes one value as a line of text and
+// `format_in` builds a string through an explicit allocator. This
+// module declares the `std.io` namespace so that programs can import it
+// with `use std::io;`.
+
+module std.io;

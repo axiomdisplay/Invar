@@ -1,0 +1,20 @@
+module own_destructure_move;
+
+use std::io;
+
+struct Pair {
+    first: String<'_, SystemAllocator>,
+    second: String<'_, SystemAllocator>,
+}
+
+fn main() -> i32 {
+    let heap = SystemAllocator::new();
+    let pair = Pair {
+        first: String::from_str_in("left", &heap).unwrap(),
+        second: String::from_str_in("right", &heap).unwrap(),
+    };
+    let Pair { first, second } = move pair;
+    io::println(&first);
+    io::println(&second);
+    0
+}

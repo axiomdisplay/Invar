@@ -1,0 +1,15 @@
+module err_use_after_move;
+
+use std::io;
+
+fn consume(text: String<'_, SystemAllocator>) {
+    io::println(&text);
+}
+
+fn main() -> i32 {
+    let heap = SystemAllocator::new();
+    let value = String::from_str_in("Invar", &heap).unwrap();
+    consume(move value);
+    io::println(&value);
+    0
+}

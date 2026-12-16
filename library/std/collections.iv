@@ -1,0 +1,9 @@
+// Standard collections module of the Invar language.
+//
+// This file is part of the prelude that the compiler driver compiles
+// before every user program. The growable collections, including the
+// allocator borrowed vector type `Vec`, are compiler builtins. This
+// module declares the `std.collections` namespace so that programs can
+// import collection types with `use std::collections::Vec;`.
+
+module std.collections;

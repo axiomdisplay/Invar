@@ -1,0 +1,163 @@
+# Continuous integration pipeline of the Invar compiler workspace.
+#
+# Design decisions of this workflow:
+#
+# 1. Parity with local validation. Every job invokes the canonical
+#    recipes of the repository justfile, so CI and local runs execute
+#    the same task definitions. The local entry point remains
+#    `just ci`; this pipeline splits the recipes into jobs for
+#    parallel execution.
+#
+# 2. No third party actions. Tool installation uses plain shell steps
+#    with rustup and cargo. The only external action is
+#    actions/checkout, pinned to its major version, because checking
+#    out the repository cannot be done with shell steps.
+#
+# 3. Pinned versions. The Rust toolchain comes from
+#    rust-toolchain.toml (1.100.1). The nightly jobs install the
+#    nightly toolchain explicitly with the miri component where
+#    needed. The helper tools are installed through
+#    cargo install with fixed versions and --locked, which replaces
+#    the unpinned installs of the `just setup` recipe for CI
+#    determinism.
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  formatting:
+    name: formatting
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+      - name: Install the task runner
+        run: cargo install just --version 1.40.0 --locked
+      - name: Verify formatting
+        run: just fmt
+
+  compile:
+    name: compile
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+      - name: Install the task runner
+        run: cargo install just --version 1.40.0 --locked
+      - name: Compile the workspace
+        run: just check
+
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+      - name: Install the task runner
+        run: cargo install just --version 1.40.0 --locked
+      - name: Run static lint checks
+        run: just lint
+
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+      - name: Install the task runner
+        run: cargo install just --version 1.40.0 --locked
+      - name: Run the test suites
+        run: just test
+
+  dependency-policy:
+    name: dependency policy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+      - name: Install the task runner
+        run: cargo install just --version 1.40.0 --locked
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --version 0.18.5 --locked
+      - name: Run dependency policy checks
+        run: just deny
+
+  feature-matrix:
+    name: feature matrix
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+      - name: Install the task runner
+        run: cargo install just --version 1.40.0 --locked
+      - name: Install cargo-hack
+        run: cargo install cargo-hack --version 0.6.36 --locked
+      - name: Test all supported feature combinations
+        run: just feature-matrix
+
+  unused-dependencies:
+    name: unused dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+      - name: Install the nightly toolchain
+        run: rustup toolchain install nightly --profile minimal
+      - name: Install the task runner
+        run: cargo install just --version 1.40.0 --locked
+      - name: Install cargo-udeps
+        run: cargo install cargo-udeps --version 0.1.55 --locked
+      - name: Detect unused dependencies
+        run: just udeps
+
+  miri:
+    name: miri
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+      - name: Install the nightly toolchain with miri
+        run: rustup toolchain install nightly --profile minimal --component miri
+      - name: Install the task runner
+        run: cargo install just --version 1.40.0 --locked
+      - name: Run the interpreter based tests of the unsafe containing crates
+        run: just miri
+
+  docs:
+    name: docs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+      - name: Install the task runner
+        run: cargo install just --version 1.40.0 --locked
+      - name: Build the API documentation
+        run: just docs

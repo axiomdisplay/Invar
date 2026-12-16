@@ -1,0 +1,14 @@
+// Demonstrates an allocator backed string with in place mutation through
+// an exclusive borrow.
+
+module string_usage;
+
+use std::io;
+
+fn main() -> i32 {
+    let heap = SystemAllocator::new();
+    let mut text = String::from_str_in("count: ", &heap).unwrap();
+    text.push_str("three");
+    io::println(&text);
+    0
+}

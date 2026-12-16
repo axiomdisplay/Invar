@@ -1,0 +1,15 @@
+module err_non_exhaustive;
+
+enum Status {
+    Idle,
+    Running,
+    Finished,
+}
+
+fn main() -> i32 {
+    match Status::Idle {
+        Status::Idle => 0,
+        Status::Running => 1,
+    };
+    0
+}

@@ -1,0 +1,15 @@
+module ctr_for_vec;
+
+use std::io;
+
+fn main() -> i32 {
+    let heap = SystemAllocator::new();
+    let mut items = Vec::new_in(&heap);
+    items.try_push(3).unwrap();
+    items.try_push(5).unwrap();
+    items.try_push(8).unwrap();
+    for item in items.iter() {
+        io::println(item);
+    }
+    0
+}

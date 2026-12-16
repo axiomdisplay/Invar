@@ -1,0 +1,26 @@
+module ctr_option_result;
+
+use std::io;
+use core::option::Option;
+
+fn divide(numerator: i32, denominator: i32) -> Option<i32> {
+    if denominator == 0 {
+        Option::None
+    } else {
+        Option::Some(numerator / denominator)
+    }
+}
+
+fn main() -> i32 {
+    let first = divide(10, 2).unwrap();
+    io::println(first);
+    match divide(7, 2) {
+        Option::Some(value) => io::println(value),
+        Option::None => io::println(0),
+    };
+    match divide(1, 0) {
+        Option::Some(value) => io::println(value),
+        Option::None => io::println(999),
+    };
+    0
+}

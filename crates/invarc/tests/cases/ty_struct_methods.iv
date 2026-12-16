@@ -1,0 +1,33 @@
+module ty_struct_methods;
+
+use std::io;
+
+struct Vec2 {
+    x: f64,
+    y: f64,
+}
+
+impl Vec2 {
+    fn magnitude(&self) -> f64 {
+        (self.x * self.x + self.y * self.y).sqrt()
+    }
+
+    fn translate(&mut self, dx: f64, dy: f64) {
+        self.x += dx;
+        self.y += dy;
+    }
+}
+
+fn main() -> i32 {
+    let mut position = Vec2 { x: 3.0, y: 4.0 };
+    {
+        let view = &position;
+        io::println(view.magnitude());
+    }
+    {
+        let handle = &mut position;
+        handle.translate(1.0, 1.0);
+    }
+    io::println(position.x);
+    0
+}

@@ -1,0 +1,10 @@
+module alg_bitwise;
+
+use std::io;
+
+fn main() -> i32 {
+    io::println(12 & 10);
+    io::println(12 | 10);
+    io::println(12 ^ 10);
+    0
+}

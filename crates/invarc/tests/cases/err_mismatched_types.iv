@@ -1,0 +1,6 @@
+module err_mismatched_types;
+
+fn main() -> i32 {
+    let flag: i32 = true;
+    0
+}

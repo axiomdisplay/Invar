@@ -1,0 +1,32 @@
+module application;
+
+use core::option::Option;
+use std::io;
+
+fn scaled(needle: i32) -> Option<i32> {
+    if needle > 10 {
+        Option::Some(needle * 2)
+    } else {
+        Option::None
+    }
+}
+
+fn doubled(needle: i32) -> Option<i32> {
+    let value = scaled(needle)?;
+    Option::Some(value * 2)
+}
+
+fn main() -> i32 {
+    let present = scaled(20);
+    io::println(present.is_some());
+    io::println(present.unwrap());
+    match doubled(20) {
+        Option::Some(value) => io::println(value),
+        Option::None => io::println(0),
+    }
+    match doubled(5) {
+        Option::Some(value) => io::println(value),
+        Option::None => io::println(1),
+    }
+    0
+}

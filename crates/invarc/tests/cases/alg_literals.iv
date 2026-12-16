@@ -1,0 +1,19 @@
+module alg_literals;
+
+use std::io;
+
+fn main() -> i32 {
+    let decimal: i32 = 42;
+    let hexadecimal: i32 = 0xff;
+    let binary: i32 = 0b1010;
+    let octal: i32 = 0o52;
+    let grouped: i32 = 1_000_000;
+    let ratio: f64 = 2.5;
+    io::println(decimal);
+    io::println(hexadecimal);
+    io::println(binary);
+    io::println(octal);
+    io::println(grouped);
+    io::println(ratio);
+    0
+}

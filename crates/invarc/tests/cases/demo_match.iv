@@ -1,0 +1,27 @@
+module application;
+
+use std::io;
+
+enum Shape {
+    Circle(i64),
+    Square(i64),
+    Point,
+}
+
+fn area(shape: Shape) -> i64 {
+    match shape {
+        Shape::Circle(radius) => 3 * radius * radius,
+        Shape::Square(side) => side * side,
+        Shape::Point => 0,
+    }
+}
+
+fn main() -> i32 {
+    let first = area(Shape::Circle(2));
+    let second = area(Shape::Square(5));
+    let third = area(Shape::Point);
+    io::println(first);
+    io::println(second);
+    io::println(third);
+    0
+}

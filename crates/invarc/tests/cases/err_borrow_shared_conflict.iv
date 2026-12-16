@@ -1,0 +1,11 @@
+module err_borrow_shared_conflict;
+
+use std::io;
+
+fn main() -> i32 {
+    let mut count: i32 = 0;
+    let observer = &count;
+    count = count + 1;
+    io::println(*observer);
+    0
+}

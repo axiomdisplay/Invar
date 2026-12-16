@@ -1,0 +1,17 @@
+module application;
+
+use std::io;
+
+fn main() -> i32 {
+    let sum: i32 = 10 + 20 * 3;
+    io::println(sum);
+    let quotient: i32 = 7 / 2;
+    let remainder: i32 = 7 % 2;
+    io::println(quotient);
+    io::println(remainder);
+    let negated: i32 = 0 - 41;
+    io::println(negated);
+    let combined: i32 = (sum + quotient) * 2 - remainder;
+    io::println(combined);
+    0
+}

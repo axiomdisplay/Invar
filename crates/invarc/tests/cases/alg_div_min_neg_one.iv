@@ -1,0 +1,7 @@
+module alg_div_min_neg_one;
+
+fn main() -> i32 {
+    let minimum: i32 = -2147483647 - 1;
+    let quotient = minimum / -1;
+    0
+}

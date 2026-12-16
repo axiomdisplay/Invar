@@ -1,0 +1,11 @@
+module own_move_init;
+
+use std::io;
+
+fn main() -> i32 {
+    let heap = SystemAllocator::new();
+    let original = String::from_str_in("transfer", &heap).unwrap();
+    let replacement = move original;
+    io::println(&replacement);
+    0
+}

@@ -1,0 +1,35 @@
+module application;
+
+use std::io;
+
+fn identity<T>(value: T) -> T {
+    value
+}
+
+fn pick<T>(flag: bool, first: T, second: T) -> T {
+    if flag {
+        first
+    } else {
+        second
+    }
+}
+
+struct Holder<T> {
+    value: T,
+}
+
+impl<T: Copy> Holder<T> {
+    fn get(&self) -> T {
+        self.value
+    }
+}
+
+fn main() -> i32 {
+    io::println(identity(41));
+    io::println(identity(41) + 1);
+    io::println(pick(true, 7, 9));
+    io::println(pick(false, 7, 9));
+    let holder = Holder { value: 77 };
+    io::println(holder.get());
+    0
+}

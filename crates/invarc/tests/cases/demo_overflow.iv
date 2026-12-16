@@ -1,0 +1,7 @@
+module application;
+
+fn main() -> i32 {
+    let limit: i32 = 2147483647;
+    let beyond = limit + 1;
+    beyond
+}

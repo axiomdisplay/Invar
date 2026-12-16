@@ -1,0 +1,17 @@
+module ctr_get_recoverable;
+
+use std::io;
+use core::option::Option;
+
+fn main() -> i32 {
+    let values: [i32; 3] = [1, 2, 3];
+    match values.get(1) {
+        Option::Some(value) => io::println(*value),
+        Option::None => io::println(0),
+    };
+    match values.get(5) {
+        Option::Some(value) => io::println(*value),
+        Option::None => io::println(0),
+    };
+    0
+}

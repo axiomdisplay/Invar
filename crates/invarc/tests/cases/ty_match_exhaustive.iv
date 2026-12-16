@@ -1,0 +1,23 @@
+module ty_match_exhaustive;
+
+use std::io;
+
+enum Status {
+    Idle,
+    Running,
+    Finished,
+}
+
+fn main() -> i32 {
+    match Status::Idle {
+        Status::Idle => io::println(1),
+        Status::Running => io::println(2),
+        Status::Finished => io::println(3),
+    };
+    match Status::Finished {
+        Status::Idle => io::println(1),
+        Status::Running => io::println(2),
+        Status::Finished => io::println(3),
+    };
+    0
+}

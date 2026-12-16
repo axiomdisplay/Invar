@@ -1,0 +1,16 @@
+module alg_cast_valid;
+
+use std::io;
+
+fn main() -> i32 {
+    let small: i32 = 1000;
+    let wide: i64 = small as i64;
+    io::println(wide);
+    let byte: u8 = 200;
+    let extended: u32 = byte as u32;
+    io::println(extended);
+    let value: i32 = 5;
+    let flipped: i64 = -value as i64;
+    io::println(flipped);
+    0
+}

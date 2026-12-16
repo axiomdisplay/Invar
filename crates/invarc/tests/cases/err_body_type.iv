@@ -1,0 +1,9 @@
+module err_body_type;
+
+fn produce() -> i32 {
+    true
+}
+
+fn main() -> i32 {
+    0
+}

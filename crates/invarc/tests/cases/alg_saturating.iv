@@ -1,0 +1,13 @@
+module alg_saturating;
+
+use std::io;
+
+fn main() -> i32 {
+    let base: u8 = 250;
+    io::println(base.saturating_add(10));
+    let signed: i8 = 127;
+    io::println(signed.saturating_add(1));
+    let minimum: i32 = -2147483647 - 1;
+    io::println(minimum.saturating_add(-1));
+    0
+}

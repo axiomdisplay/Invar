@@ -1,0 +1,12 @@
+module alg_arith_basic;
+
+use std::io;
+
+fn main() -> i32 {
+    io::println(7 + 3 * 2);
+    io::println((10 - 4) / 2);
+    io::println(7 / 2);
+    io::println(7 % 2);
+    io::println(-7 / 2);
+    0
+}

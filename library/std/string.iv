@@ -1,0 +1,9 @@
+// Standard string module of the Invar language.
+//
+// This file is part of the prelude that the compiler driver compiles
+// before every user program. The allocator borrowed string type
+// `String` and its construction and mutation operations are compiler
+// builtins. This module declares the `std.string` namespace so that
+// programs can import string facilities by module.
+
+module std.string;

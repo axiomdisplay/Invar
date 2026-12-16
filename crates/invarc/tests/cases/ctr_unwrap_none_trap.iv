@@ -1,0 +1,15 @@
+module ctr_unwrap_none_trap;
+
+use std::io;
+use core::option::Option;
+
+fn fetch() -> Option<i32> {
+    Option::None
+}
+
+fn main() -> i32 {
+    io::println("before");
+    let value = fetch().unwrap();
+    io::println(value);
+    0
+}

@@ -1,0 +1,18 @@
+module alg_bool_short_circuit;
+
+use std::io;
+
+fn note(value: i32) -> bool {
+    io::println(value);
+    value != 0
+}
+
+fn main() -> i32 {
+    let first = note(0) && note(1);
+    let second = note(1) || note(2);
+    let third = note(3) && note(4);
+    io::println(first);
+    io::println(second);
+    io::println(third);
+    0
+}

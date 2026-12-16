@@ -1,0 +1,11 @@
+module alg_div_by_zero;
+
+use std::io;
+
+fn main() -> i32 {
+    io::println("start");
+    let numerator: i32 = 10;
+    let denominator: i32 = 0;
+    io::println(numerator / denominator);
+    0
+}

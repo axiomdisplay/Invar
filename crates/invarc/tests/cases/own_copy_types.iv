@@ -1,0 +1,11 @@
+module own_copy_types;
+
+use std::io;
+
+fn main() -> i32 {
+    let a: i32 = 10;
+    let b = a;
+    io::println(a);
+    io::println(b);
+    0
+}

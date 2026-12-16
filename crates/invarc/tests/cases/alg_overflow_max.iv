@@ -1,0 +1,7 @@
+module alg_overflow_max;
+
+fn main() -> i32 {
+    let maximum: i32 = 2147483647;
+    let limit = maximum + 1;
+    0
+}

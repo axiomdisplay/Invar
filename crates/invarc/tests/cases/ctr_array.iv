@@ -1,0 +1,11 @@
+module ctr_array;
+
+use std::io;
+
+fn main() -> i32 {
+    let values: [i32; 4] = [10, 20, 30, 40];
+    io::println(values[0]);
+    io::println(values[3]);
+    io::println(values[0] + values[1] + values[2] + values[3]);
+    0
+}

@@ -1,0 +1,18 @@
+// Demonstrates an allocator backed vector: growth through try_push and
+// iteration through iter.
+
+module vec_usage;
+
+use std::io;
+
+fn main() -> i32 {
+    let heap = SystemAllocator::new();
+    let mut items = Vec::new_in(&heap);
+    items.try_push(2).unwrap();
+    items.try_push(4).unwrap();
+    items.try_push(6).unwrap();
+    for item in items.iter() {
+        io::println(item);
+    }
+    0
+}

@@ -1,0 +1,9 @@
+// Standard synchronization module of the Invar language.
+//
+// This file is part of the prelude that the compiler driver compiles
+// before every user program. The atomic types and the marker traits
+// `Send` and `Sync` are compiler builtins. This module declares the
+// `std.sync` namespace so that programs can import synchronization
+// facilities by module.
+
+module std.sync;

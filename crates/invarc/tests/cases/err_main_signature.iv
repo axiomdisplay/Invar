@@ -1,0 +1,5 @@
+module err_main_signature;
+
+fn main() -> i64 {
+    0
+}

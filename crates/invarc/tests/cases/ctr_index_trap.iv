@@ -1,0 +1,10 @@
+module ctr_index_trap;
+
+use std::io;
+
+fn main() -> i32 {
+    let values: [i32; 3] = [1, 2, 3];
+    io::println("before");
+    io::println(values[5]);
+    0
+}

@@ -1,0 +1,15 @@
+module own_mut_borrow;
+
+use std::io;
+
+fn append_suffix(value: &mut String<'_, SystemAllocator>) {
+    value.push_str(" language");
+}
+
+fn main() -> i32 {
+    let heap = SystemAllocator::new();
+    let mut name = String::from_str_in("Invar", &heap).unwrap();
+    append_suffix(&mut name);
+    io::println(&name);
+    0
+}

@@ -1,0 +1,28 @@
+module application;
+
+use std::io;
+
+fn main() -> i32 {
+    let mut counter: i32 = 0;
+    let mut total: i32 = 0;
+    while counter < 5 {
+        counter += 1;
+        total += counter;
+    }
+    io::println(total);
+    let mut steps: i32 = 0;
+    loop {
+        steps += 1;
+        if steps >= 3 {
+            break;
+        }
+    }
+    io::println(steps);
+    let flag: i32 = if total == 15 && steps == 3 {
+        1
+    } else {
+        0
+    };
+    io::println(flag);
+    0
+}

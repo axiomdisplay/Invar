@@ -1,0 +1,64 @@
+// Core result type of the Invar language.
+//
+// This file is part of the prelude that the compiler driver compiles
+// before every user program. The `Result` enum represents an operation
+// that either produced a value or failed with an error. The consuming
+// `unwrap` and `expect` methods trap when they are applied to `Err`;
+// the traps are raised through the compiler provided functions
+// `core::primitive::panic_err` and `core::primitive::expect_failed`,
+// which never return.
+
+module core.result;
+
+use core::option::Option;
+
+pub enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+impl<T, E> Result<T, E> {
+    pub fn is_ok(&self) -> bool {
+        match self {
+            Result::Ok(_) => true,
+            Result::Err(_) => false,
+        }
+    }
+
+    pub fn is_err(&self) -> bool {
+        match self {
+            Result::Ok(_) => false,
+            Result::Err(_) => true,
+        }
+    }
+
+    pub fn ok(self) -> Option<T> {
+        match self {
+            Result::Ok(value) => Option::Some(value),
+            Result::Err(_) => Option::None,
+        }
+    }
+
+    pub fn unwrap(self) -> T {
+        match self {
+            Result::Ok(value) => value,
+            Result::Err(_) => core::primitive::panic_err(),
+        }
+    }
+
+    // Invar 0.1 carries no message with `expect`. The trap reason
+    // `expect-failed` identifies the failure.
+    pub fn expect(self) -> T {
+        match self {
+            Result::Ok(value) => value,
+            Result::Err(_) => core::primitive::expect_failed(),
+        }
+    }
+
+    pub fn map_err<E2>(self, convert: fn(E) -> E2) -> Result<T, E2> {
+        match self {
+            Result::Ok(value) => Result::Ok(value),
+            Result::Err(error) => Result::Err(convert(error)),
+        }
+    }
+}

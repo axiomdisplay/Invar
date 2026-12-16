@@ -3,10 +3,15 @@ name = "invar-interp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Compiler stage crate of the Invar compiler"
+description = "Abstract machine that interprets Invar MIR modules"
 repository.workspace = true
 
 [dependencies]
+invar-arena = { path = "../invar-arena" }
+invar-diagnostics = { path = "../invar-diagnostics" }
+invar-semantic = { path = "../invar-semantic" }
+invar-frontend = { path = "../invar-frontend" }
+invar-mir = { path = "../invar-mir" }
 
 [lints]
 workspace = true

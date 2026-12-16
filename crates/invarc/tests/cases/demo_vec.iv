@@ -1,0 +1,22 @@
+module application;
+
+use core::result::Result;
+use std::io;
+
+fn recorded_push(numbers: &mut Vec<'_, i32, SystemAllocator>, value: i32) -> i32 {
+    match numbers.try_push(value) {
+        Result::Ok(_) => 0,
+        Result::Err(_) => 1,
+    }
+}
+
+fn main() -> i32 {
+    let heap = SystemAllocator::new();
+    let mut numbers = Vec::new_in(&heap);
+    recorded_push(&mut numbers, 10);
+    recorded_push(&mut numbers, 20);
+    recorded_push(&mut numbers, 30);
+    io::println(numbers.len());
+    io::println(numbers[1]);
+    0
+}

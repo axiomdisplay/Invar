@@ -1,0 +1,12 @@
+module own_assignment_move;
+
+use std::io;
+
+fn main() -> i32 {
+    let heap = SystemAllocator::new();
+    let mut first = String::from_str_in("first", &heap).unwrap();
+    let second = String::from_str_in("second", &heap).unwrap();
+    first = move second;
+    io::println(&first);
+    0
+}

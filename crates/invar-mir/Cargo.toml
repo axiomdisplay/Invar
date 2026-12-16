@@ -3,10 +3,14 @@ name = "invar-mir"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Compiler stage crate of the Invar compiler"
+description = "Mid level intermediate representation, lowering from the typed core, monomorphization, and drop elaboration of the Invar compiler"
 repository.workspace = true
 
 [dependencies]
+invar-arena = { path = "../invar-arena" }
+invar-diagnostics = { path = "../invar-diagnostics" }
+invar-semantic = { path = "../invar-semantic" }
+invar-frontend = { path = "../invar-frontend" }
 
 [lints]
 workspace = true

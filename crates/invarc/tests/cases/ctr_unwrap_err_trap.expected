@@ -1,0 +1,2 @@
+stdout:
+trap: unwrap-on-err

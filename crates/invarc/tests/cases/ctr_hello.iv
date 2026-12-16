@@ -1,0 +1,8 @@
+module ctr_hello;
+
+use std::io;
+
+fn main() -> i32 {
+    io::println("Hello, Invar!");
+    0
+}

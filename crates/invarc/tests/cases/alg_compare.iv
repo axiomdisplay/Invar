@@ -1,0 +1,13 @@
+module alg_compare;
+
+use std::io;
+
+fn main() -> i32 {
+    io::println(3 < 5);
+    io::println(3 > 5);
+    io::println(3 <= 3);
+    io::println(4 >= 5);
+    io::println(3 == 3);
+    io::println(3 != 3);
+    0
+}

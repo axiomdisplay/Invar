@@ -1,0 +1,40 @@
+module ty_generic_trait;
+
+use std::io;
+
+trait Area {
+    fn area(&self) -> i32;
+}
+
+struct Square {
+    side: i32,
+}
+
+struct Rectangle {
+    width: i32,
+    height: i32,
+}
+
+impl Area for Square {
+    fn area(&self) -> i32 {
+        self.side * self.side
+    }
+}
+
+impl Area for Rectangle {
+    fn area(&self) -> i32 {
+        self.width * self.height
+    }
+}
+
+fn print_area<T: Area>(shape: &T) {
+    io::println(shape.area());
+}
+
+fn main() -> i32 {
+    let square = Square { side: 5 };
+    let rectangle = Rectangle { width: 4, height: 6 };
+    print_area(&square);
+    print_area(&rectangle);
+    0
+}

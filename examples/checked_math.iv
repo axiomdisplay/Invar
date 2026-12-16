@@ -1,0 +1,15 @@
+// Demonstrates saturating and wrapping arithmetic beside the checked
+// default. Ordinary arithmetic traps on overflow.
+
+module checked_math;
+
+use std::io;
+
+fn main() -> i32 {
+    let base: u8 = 250;
+    io::println(base.saturating_add(10));
+    io::println(base.wrapping_add(10));
+    let maximum: i32 = 2147483647;
+    io::println(maximum.saturating_add(1));
+    0
+}

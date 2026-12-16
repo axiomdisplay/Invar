@@ -194,8 +194,7 @@ impl<T> Index<T> {
     /// Builds an index from a numeric position.
     ///
     /// The caller must guarantee that the position was produced by the
-    /// arena that resolves the index. Positions are only observable
-    /// through [`Index::position`].
+    /// arena that resolves the index.
     #[must_use]
     pub fn from_position(position: u32) -> Index<T> {
         Index {
@@ -229,6 +228,22 @@ impl<T> List<T> {
             start: start.position(),
             len,
             _marker: PhantomData,
+        }
+    }
+
+    /// The first index of the list.
+    ///
+    /// Returns `None` for empty lists, because an empty list names no
+    /// element and therefore has no first index.
+    #[must_use]
+    pub fn start_position(self) -> Option<Index<T>> {
+        if self.len == 0 {
+            None
+        } else {
+            Some(Index {
+                idx: self.start,
+                _marker: PhantomData,
+            })
         }
     }
 
@@ -908,6 +923,18 @@ impl fmt::Write for ArenaWriter<'_> {
 /// exactly when their strings are equal.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Symbol(u32);
+
+impl Symbol {
+    /// Builds a symbol from its interned ordinal.
+    ///
+    /// This constructor exists for tests that construct expected
+    /// symbols by interning order. Production code receives symbols
+    /// from an [`Interner`].
+    #[must_use]
+    pub fn from_ordinal(ordinal: u32) -> Symbol {
+        Symbol(ordinal)
+    }
+}
 
 /// String interner backed by [`Bytes`] storage.
 ///

@@ -11,6 +11,13 @@ name = "invarc"
 path = "src/main.rs"
 
 [dependencies]
+invar-arena = { path = "../invar-arena" }
+invar-backend = { path = "../invar-backend" }
+invar-diagnostics = { path = "../invar-diagnostics" }
+invar-frontend = { path = "../invar-frontend" }
+invar-interp = { path = "../invar-interp" }
+invar-mir = { path = "../invar-mir" }
+invar-semantic = { path = "../invar-semantic" }
 
 [lints]
 workspace = true

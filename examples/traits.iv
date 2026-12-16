@@ -1,0 +1,48 @@
+// Demonstrates a trait, static dispatch through a generic bound, and
+// dynamic dispatch through a borrowed trait object.
+
+module traits;
+
+use std::io;
+
+trait Shape {
+    fn area(&self) -> i32;
+}
+
+struct Square {
+    side: i32,
+}
+
+struct Triangle {
+    base: i32,
+    height: i32,
+}
+
+impl Shape for Square {
+    fn area(&self) -> i32 {
+        self.side * self.side
+    }
+}
+
+impl Shape for Triangle {
+    fn area(&self) -> i32 {
+        self.base * self.height / 2
+    }
+}
+
+fn print_area<T: Shape>(shape: &T) {
+    io::println(shape.area());
+}
+
+fn print_dynamic(shape: &dyn Shape) {
+    io::println(shape.area());
+}
+
+fn main() -> i32 {
+    let square = Square { side: 4 };
+    let triangle = Triangle { base: 6, height: 5 };
+    print_area(&square);
+    print_area(&triangle);
+    print_dynamic(&square);
+    0
+}

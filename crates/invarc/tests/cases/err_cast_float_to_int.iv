@@ -1,0 +1,7 @@
+module err_cast_float_to_int;
+
+fn main() -> i32 {
+    let ratio: f64 = 2.5;
+    let whole: i32 = ratio as i32;
+    0
+}

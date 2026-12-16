@@ -1,0 +1,5 @@
+module application;
+
+fn helper() -> i32 {
+    7
+}

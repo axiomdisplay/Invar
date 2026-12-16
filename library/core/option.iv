@@ -1,0 +1,37 @@
+// Core option type of the Invar language.
+//
+// This file is part of the prelude that the compiler driver compiles
+// before every user program. The `Option` enum represents a value that
+// is either present or absent. The consuming `unwrap` method traps when
+// it is applied to `None`; the trap is raised through the compiler
+// provided function `core::primitive::panic_none`, which never returns.
+
+module core.option;
+
+pub enum Option<T> {
+    Some(T),
+    None,
+}
+
+impl<T> Option<T> {
+    pub fn is_some(&self) -> bool {
+        match self {
+            Option::Some(_) => true,
+            Option::None => false,
+        }
+    }
+
+    pub fn is_none(&self) -> bool {
+        match self {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+
+    pub fn unwrap(self) -> T {
+        match self {
+            Option::Some(value) => value,
+            Option::None => core::primitive::panic_none(),
+        }
+    }
+}

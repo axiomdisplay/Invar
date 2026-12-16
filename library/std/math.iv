@@ -1,0 +1,9 @@
+// Standard mathematics module of the Invar language.
+//
+// This file is part of the prelude that the compiler driver compiles
+// before every user program. The floating point operations such as
+// `sqrt` resolve as builtin methods of the primitive numeric types.
+// This module declares the `std.math` namespace so that programs can
+// import mathematics facilities by module.
+
+module std.math;

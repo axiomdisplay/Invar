@@ -1,0 +1,12 @@
+module ctr_unwrap_err_trap;
+
+use core::result::Result;
+
+fn failing() -> Result<i32, i32> {
+    Result::Err(9)
+}
+
+fn main() -> i32 {
+    let value = failing().unwrap();
+    0
+}

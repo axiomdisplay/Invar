@@ -1,0 +1,22 @@
+module ty_enum_construct;
+
+use std::io;
+
+enum Shape {
+    Circle(i32),
+    Square(i32),
+}
+
+fn main() -> i32 {
+    let circle = Shape::Circle(3);
+    let square = Shape::Square(5);
+    match &circle {
+        Shape::Circle(radius) => io::println(3 * *radius * *radius),
+        Shape::Square(side) => io::println(*side * *side),
+    };
+    match &square {
+        Shape::Circle(radius) => io::println(3 * *radius * *radius),
+        Shape::Square(side) => io::println(*side * *side),
+    };
+    0
+}

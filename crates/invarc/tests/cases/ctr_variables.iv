@@ -1,0 +1,17 @@
+module ctr_variables;
+
+use std::io;
+
+fn main() -> i32 {
+    let count: i32 = 42;
+    let ratio: f64 = 2.5;
+    let enabled: bool = true;
+    let letter: char = 'I';
+    let label = "invar";
+    io::println(count);
+    io::println(ratio);
+    io::println(enabled);
+    io::println(letter);
+    io::println(label);
+    0
+}

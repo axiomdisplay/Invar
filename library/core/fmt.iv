@@ -1,0 +1,137 @@
+// Core display abstraction of the Invar language.
+//
+// This file is part of the prelude that the compiler driver compiles
+// before every user program. The `Display` trait converts a value into
+// an owned `String`. The returned string borrows the process allocator
+// through `SystemAllocator`, so the elided allocator lifetime resolves
+// to the static process lifetime.
+//
+// The primitive implementations pass the borrowed receiver directly to
+// `format_in`. The formatting builtin renders a primitive reference by
+// formatting the referenced value, so `impl Display for i32` covers
+// every use of a borrowed `i32` as a formatting argument.
+
+module core.fmt;
+
+pub trait Display {
+    fn display(&self) -> String<'_, SystemAllocator>;
+}
+
+impl Display for i8 {
+    fn display(&self) -> String<'_, SystemAllocator> {
+        let heap = SystemAllocator::new();
+        format_in(&heap, "{}", self).unwrap()
+    }
+}
+
+impl Display for i16 {
+    fn display(&self) -> String<'_, SystemAllocator> {
+        let heap = SystemAllocator::new();
+        format_in(&heap, "{}", self).unwrap()
+    }
+}
+
+impl Display for i32 {
+    fn display(&self) -> String<'_, SystemAllocator> {
+        let heap = SystemAllocator::new();
+        format_in(&heap, "{}", self).unwrap()
+    }
+}
+
+impl Display for i64 {
+    fn display(&self) -> String<'_, SystemAllocator> {
+        let heap = SystemAllocator::new();
+        format_in(&heap, "{}", self).unwrap()
+    }
+}
+
+impl Display for i128 {
+    fn display(&self) -> String<'_, SystemAllocator> {
+        let heap = SystemAllocator::new();
+        format_in(&heap, "{}", self).unwrap()
+    }
+}
+
+impl Display for u8 {
+    fn display(&self) -> String<'_, SystemAllocator> {
+        let heap = SystemAllocator::new();
+        format_in(&heap, "{}", self).unwrap()
+    }
+}
+
+impl Display for u16 {
+    fn display(&self) -> String<'_, SystemAllocator> {
+        let heap = SystemAllocator::new();
+        format_in(&heap, "{}", self).unwrap()
+    }
+}
+
+impl Display for u32 {
+    fn display(&self) -> String<'_, SystemAllocator> {
+        let heap = SystemAllocator::new();
+        format_in(&heap, "{}", self).unwrap()
+    }
+}
+
+impl Display for u64 {
+    fn display(&self) -> String<'_, SystemAllocator> {
+        let heap = SystemAllocator::new();
+        format_in(&heap, "{}", self).unwrap()
+    }
+}
+
+impl Display for u128 {
+    fn display(&self) -> String<'_, SystemAllocator> {
+        let heap = SystemAllocator::new();
+        format_in(&heap, "{}", self).unwrap()
+    }
+}
+
+impl Display for isize {
+    fn display(&self) -> String<'_, SystemAllocator> {
+        let heap = SystemAllocator::new();
+        format_in(&heap, "{}", self).unwrap()
+    }
+}
+
+impl Display for usize {
+    fn display(&self) -> String<'_, SystemAllocator> {
+        let heap = SystemAllocator::new();
+        format_in(&heap, "{}", self).unwrap()
+    }
+}
+
+impl Display for bool {
+    fn display(&self) -> String<'_, SystemAllocator> {
+        let heap = SystemAllocator::new();
+        format_in(&heap, "{}", self).unwrap()
+    }
+}
+
+impl Display for char {
+    fn display(&self) -> String<'_, SystemAllocator> {
+        let heap = SystemAllocator::new();
+        format_in(&heap, "{}", self).unwrap()
+    }
+}
+
+impl Display for f32 {
+    fn display(&self) -> String<'_, SystemAllocator> {
+        let heap = SystemAllocator::new();
+        format_in(&heap, "{}", self).unwrap()
+    }
+}
+
+impl Display for f64 {
+    fn display(&self) -> String<'_, SystemAllocator> {
+        let heap = SystemAllocator::new();
+        format_in(&heap, "{}", self).unwrap()
+    }
+}
+
+impl Display for String<'_, SystemAllocator> {
+    fn display(&self) -> String<'_, SystemAllocator> {
+        let heap = SystemAllocator::new();
+        format_in(&heap, "{}", self.as_str()).unwrap()
+    }
+}

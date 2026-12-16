@@ -1,0 +1,14 @@
+module err_borrow_exclusive_conflict;
+
+use std::io;
+
+fn main() -> i32 {
+    let heap = SystemAllocator::new();
+    let mut text = String::from_str_in("data", &heap).unwrap();
+    let first = &mut text;
+    let second = &mut text;
+    first.push_str(" one");
+    second.push_str(" two");
+    io::println(&text);
+    0
+}

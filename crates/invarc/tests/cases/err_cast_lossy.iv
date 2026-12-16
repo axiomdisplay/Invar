@@ -1,0 +1,7 @@
+module err_cast_lossy;
+
+fn main() -> i32 {
+    let wide: i64 = 100000;
+    let narrow: i8 = wide as i8;
+    0
+}

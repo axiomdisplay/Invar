@@ -1,0 +1,6 @@
+module err_literal_out_of_range;
+
+fn main() -> i32 {
+    let byte: u8 = 300;
+    0
+}

@@ -1,0 +1,27 @@
+module ty_dyn_dispatch;
+
+use std::io;
+
+trait Area {
+    fn area(&self) -> i32;
+}
+
+struct Square {
+    side: i32,
+}
+
+impl Area for Square {
+    fn area(&self) -> i32 {
+        self.side * self.side
+    }
+}
+
+fn print_dynamic(shape: &dyn Area) {
+    io::println(shape.area());
+}
+
+fn main() -> i32 {
+    let square = Square { side: 7 };
+    print_dynamic(&square);
+    0
+}

@@ -1,0 +1,6 @@
+module err_branch_types;
+
+fn main() -> i32 {
+    let value = if 1 < 2 { 10 } else { 2.5 };
+    0
+}

@@ -1,0 +1,14 @@
+module ctr_module_use;
+
+use std::io;
+
+mod math {
+    pub fn double(value: i32) -> i32 {
+        value * 2
+    }
+}
+
+fn main() -> i32 {
+    io::println(math::double(21));
+    0
+}

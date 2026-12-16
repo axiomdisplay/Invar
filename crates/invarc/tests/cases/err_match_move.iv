@@ -1,0 +1,18 @@
+module err_match_move;
+
+use std::io;
+
+enum Message {
+    Text(String<'_, SystemAllocator>),
+    Empty,
+}
+
+fn main() -> i32 {
+    let heap = SystemAllocator::new();
+    let message = Message::Text(String::from_str_in("payload", &heap).unwrap());
+    match message {
+        Message::Text(text) => io::println(&text),
+        Message::Empty => io::println(0),
+    };
+    0
+}
