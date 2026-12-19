@@ -425,6 +425,22 @@ impl DropElaborator {
         List::from_positions(first, len)
     }
 
+    /// Iterates one destruction sequence this elaborator produced.
+    ///
+    /// The sequence lists of [`DropElaborator::exit_scope`],
+    /// [`DropElaborator::exit_until`], and [`DropElaborator::exit_all`]
+    /// are position lists into a scratch arena owned by the elaborator,
+    /// so the caller resolves them through this accessor. Actions are
+    /// yielded in destruction order: innermost scope first, and reverse
+    /// declaration order within one scope.
+    ///
+    /// A sequence remains readable until the elaborator is dropped;
+    /// later exits append to the same arena without disturbing earlier
+    /// runs.
+    pub fn iter_actions(&self, list: List<DropAction>) -> impl Iterator<Item = DropAction> {
+        self.actions.iter_list(list).map(|(_, action)| *action)
+    }
+
     /// Appends one action to the scratch arena. A rejected push can only
     /// truncate the sequence; the lowering stage surfaces arena capacity
     /// failures through its own error reporting.

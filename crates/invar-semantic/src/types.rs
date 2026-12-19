@@ -578,8 +578,10 @@ impl TyArena {
         self.lists.iter_list(list)
     }
 
+
+
     /// Appends elements to the list arena and builds a list handle.
-    fn push_list(&mut self, elements: &[TyId]) -> Result<List<TyId>, ArenaError> {
+    pub fn push_list(&mut self, elements: &[TyId]) -> Result<List<TyId>, ArenaError> {
         let start = self.lists.next_index();
         for element in elements {
             self.lists.try_push(*element)?;

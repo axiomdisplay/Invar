@@ -66,6 +66,18 @@ use invar_arena::{Arena, ArenaError, ArenaWriter, Bytes, Index, List, Range};
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct FileId(u32);
 
+impl FileId {
+    /// Builds a file identifier from a registration position.
+    ///
+    /// Production code receives identifiers from
+    /// [`SourceMap::register`]. This constructor exists for synthetic
+    /// positions such as placeholder states inside compiler phases.
+    #[must_use]
+    pub fn from_position(position: u32) -> FileId {
+        FileId(position)
+    }
+}
+
 /// Severity of a diagnostic.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Severity {
