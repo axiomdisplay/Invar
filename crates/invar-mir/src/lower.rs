@@ -229,6 +229,22 @@ pub trait TypedProgramView {
     /// the type has one.
     fn drop_method_of(&self, ty: TyId) -> Option<DefIdRef>;
 
+    /// Resolves one method of a trait declaration to the method of the
+    /// implementation that serves one concrete receiver type.
+    ///
+    /// Returns `None` when the definition names no method of a trait
+    /// declaration or the trait holds no implementation for the
+    /// receiver.
+    fn trait_method_target(&self, method_def: DefIdRef, receiver: TyId) -> Option<DefIdRef>;
+
+    /// The first declared method of one trait.
+    ///
+    /// Returns `None` when the definition names no trait declaration
+    /// or the trait declares no method. The dyn pair of version 0.1
+    /// carries a single entry vtable, so the first declared method
+    /// names the dispatch target of the whole trait.
+    fn trait_first_method(&self, trait_def: DefIdRef) -> Option<DefIdRef>;
+
     /// The evaluated module constant at a table position.
     fn constant(&self, position: u32) -> Option<ConstValue>;
 
@@ -2132,6 +2148,11 @@ impl Walker<'_, '_> {
                 let ty = self.sub(ty)?;
                 self.lower_coerce_slice(inner, ty, span)
             }
+            TypedExprKind::CoerceDyn(inner) => {
+                let inner = inner;
+                let ty = self.sub(ty)?;
+                self.lower_coerce_dyn(inner, ty, span)
+            }
             TypedExprKind::Unit => Ok(Operand::Const(Const::Unit)),
             TypedExprKind::Never => {
                 self.terminate(TerminatorKind::Unreachable, span)?;
@@ -2889,12 +2910,27 @@ impl Walker<'_, '_> {
 
     /// Resolves the monomorphized callee of one definition call and
     /// enqueues the recovered instantiation.
+    ///
+    /// # How It Works
+    ///
+    /// A definition call that names the method of a trait declaration
+    /// holds no body of its own: the first actual argument is the
+    /// substituted receiver, and the implementation method of the
+    /// receiver type serves the call. Every other definition resolves
+    /// its substitution from the declared parameters and the actuals.
     fn resolve_def_callee(
         &mut self,
         def: DefIdRef,
         actuals: &[TyId],
         span: Span,
     ) -> Result<CalleeMir, Reported> {
+        let def = match actuals.first() {
+            Some(receiver) => {
+                let target = self.driver.view.trait_method_target(def, *receiver);
+                target.unwrap_or(def)
+            }
+            None => def,
+        };
         let count = self.driver.view.sig_param_count(def).unwrap_or(0);
         let mut buffer = [TyId::from_position(0); MAX_SUBST_ARGS];
         let mut filled = 0usize;
@@ -4143,6 +4179,90 @@ impl Walker<'_, '_> {
             }),
         ])?;
         let place = self.temp_with(Rvalue::Aggregate(Aggregate::None, ops), ty, span, true)?;
+        self.read_place(place)
+    }
+
+    /// Lowers one concrete reference to dyn reference coercion.
+    ///
+    /// # How It Works
+    ///
+    /// The dyn pair of version 0.1 is the pair of the data reference
+    /// and one vtable identifier, and the single entry vtable contract
+    /// resolves the identifier to the monomorphized function of the
+    /// first declared method of the trait. The implementation method
+    /// of the substituted receiver type names the identifier, so the
+    /// coercion resolves it through the view and enqueues its
+    /// monomorphization, which the dispatch of the pair finds through
+    /// the function table of the module.
+    fn lower_coerce_dyn(
+        &mut self,
+        inner: TypedExprId,
+        ty: TyId,
+        span: Span,
+    ) -> Result<Operand, Reported> {
+        let inner_unsub = self.expr_ty(inner)?;
+        let inner_ty = self.sub(inner_unsub)?;
+        let trait_def = match self.driver.view.ty_kind(ty) {
+            Some(Ty::Ref { inner, .. }) => match self.driver.view.ty_kind(*inner) {
+                Some(Ty::Dyn { trait_def, .. }) => *trait_def,
+                _ => {
+                    return Err(self.fail(
+                        CODE_EXPRESSION,
+                        format_args!("the coerced value is no dyn reference"),
+                    ));
+                }
+            },
+            _ => {
+                return Err(self.fail(
+                    CODE_EXPRESSION,
+                    format_args!("the coerced value is no dyn reference"),
+                ));
+            }
+        };
+        let receiver = match self.driver.view.ty_kind(inner_ty) {
+            Some(Ty::Ref { inner, .. }) => *inner,
+            _ => {
+                return Err(self.fail(
+                    CODE_EXPRESSION,
+                    format_args!("the coerced value is no reference"),
+                ));
+            }
+        };
+        let method = self
+            .driver
+            .view
+            .trait_first_method(trait_def.position())
+            .ok_or_else(|| {
+                self.fail(CODE_EXPRESSION, format_args!("the trait declares no method"))
+            })?;
+        let target = self
+            .driver
+            .view
+            .trait_method_target(method, receiver)
+            .ok_or_else(|| {
+                self.fail(
+                    CODE_EXPRESSION,
+                    format_args!("the trait holds no implementation for the receiver"),
+                )
+            })?;
+        // The vtable identifier must name a monomorphized function of
+        // the module, so the implementation method is enqueued with the
+        // receiver actual of the coercion.
+        let _ = self.resolve_def_callee(target, &[receiver], span)?;
+        let operand = self.lower_expr(inner)?;
+        let data = self.temp_with(Rvalue::Use(operand), inner_ty, span, true)?;
+        let ops = self.push_operands(&[
+            Operand::Copy(data),
+            Operand::Const(Const::Int {
+                value: i128::from(target),
+                ty: IntTy::Usize,
+            }),
+        ])?;
+        let agg = Aggregate::Struct {
+            adt: DYN_PAIR_ADT,
+            fields: ops,
+        };
+        let place = self.temp_with(Rvalue::Aggregate(agg, ops), ty, span, true)?;
         self.read_place(place)
     }
 

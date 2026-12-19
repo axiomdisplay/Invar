@@ -237,6 +237,9 @@ pub enum BuiltinFn {
     StringFromStrIn,
     /// `String::try_push_str`.
     StringTryPushStr,
+    /// `String::push_str`. The append of the exclusive receiver that
+    /// traps on a growth the modeled heap cannot serve.
+    StringPushStr,
     /// `String::as_str`.
     StringAsStr,
     /// `String::len`.

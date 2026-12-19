@@ -922,6 +922,95 @@ fn args_eq(a: List<TyId>, b: List<TyId>, arena: &TyArena) -> bool {
     true
 }
 
+/// Structural equality of two types with every region ignored.
+///
+/// # How It Works
+///
+/// The walk mirrors [`ty_eq`] except that the region of a reference
+/// and the region of a builtin container take no part in the
+/// comparison. The method resolution of the coherence table uses the
+/// relaxed form, because an implementation that spells an elided
+/// region serves every region of the queried self type: the lifetime
+/// rules of signatures govern the regions, not the method lookup.
+///
+/// # Performance
+///
+/// Constant time when the identifiers are equal, otherwise linear in
+/// the size of the smaller type.
+#[must_use]
+pub fn ty_eq_mod_regions(a: TyId, b: TyId, arena: &TyArena) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Some(x), Some(y)) = (arena.get(a), arena.get(b)) else {
+        return false;
+    };
+    match (x, y) {
+        (Ty::Bool, Ty::Bool)
+        | (Ty::Char, Ty::Char)
+        | (Ty::Byte, Ty::Byte)
+        | (Ty::Unit, Ty::Unit)
+        | (Ty::Never, Ty::Never)
+        | (Ty::Str, Ty::Str)
+        | (Ty::Error, Ty::Error) => true,
+        (Ty::Int(a), Ty::Int(b)) => a == b,
+        (Ty::Float(a), Ty::Float(b)) => a == b,
+        (Ty::Slice(a), Ty::Slice(b)) => ty_eq_mod_regions(*a, *b, arena),
+        (
+            Ty::Array {
+                element: ae,
+                length: al,
+            },
+            Ty::Array {
+                element: be,
+                length: bl,
+            },
+        ) => al == bl && ty_eq_mod_regions(*ae, *be, arena),
+        (Ty::Ref { mutable: am, inner: ai, .. }, Ty::Ref { mutable: bm, inner: bi, .. }) => {
+            am == bm && ty_eq_mod_regions(*ai, *bi, arena)
+        }
+        (Ty::Tuple(a), Ty::Tuple(b)) => args_eq_mod_regions(*a, *b, arena),
+        (Ty::Adt { adt: aa, args: xa }, Ty::Adt { adt: ba, args: xb }) => {
+            aa == ba && args_eq_mod_regions(*xa, *xb, arena)
+        }
+        (Ty::Builtin { id: ai, args: xa, .. }, Ty::Builtin { id: bi, args: xb, .. }) => {
+            ai == bi && args_eq_mod_regions(*xa, *xb, arena)
+        }
+        (Ty::Dyn { trait_def: at, args: xa }, Ty::Dyn { trait_def: bt, args: xb }) => {
+            at == bt && args_eq_mod_regions(*xa, *xb, arena)
+        }
+        (Ty::Fn { def: a }, Ty::Fn { def: b }) => a == b,
+        (
+            Ty::FnPtr {
+                params: a_params,
+                result: a_result,
+            },
+            Ty::FnPtr {
+                params: b_params,
+                result: b_result,
+            },
+        ) => {
+            args_eq_mod_regions(*a_params, *b_params, arena)
+                && ty_eq_mod_regions(*a_result, *b_result, arena)
+        }
+        (Ty::Param(a) | Ty::Infer(a), Ty::Param(b) | Ty::Infer(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Element wise region relaxed equality of two argument lists.
+fn args_eq_mod_regions(a: List<TyId>, b: List<TyId>, arena: &TyArena) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for ((_, x), (_, y)) in arena.iter_list(a).zip(arena.iter_list(b)) {
+        if !ty_eq_mod_regions(*x, *y, arena) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Table of `Copy` facts, one entry per resolver definition.
 ///
 /// Entry `n` records whether definition `n` is an algebraic data type

@@ -545,6 +545,9 @@ pub enum TypedExprKind {
     },
     /// A coercion of an array reference to a slice reference.
     CoerceSlice(TypedExprId),
+    /// A coercion of a reference to a concrete type into a reference
+    /// of the dynamic dispatch form of one of its traits.
+    CoerceDyn(TypedExprId),
     /// The unit value.
     Unit,
     /// The never value; emitted when a subtree failed to type.
@@ -974,6 +977,14 @@ pub struct TypedProgram {
     pub const_defs: Arena<DefId>,
     /// The entry point when one was accepted.
     pub entry: Option<DefId>,
+    /// The method rows of implementations and trait declarations.
+    ///
+    /// The rows hold the synthetic definitions of every method, so a
+    /// consumer resolves a method definition through its row. The
+    /// rows of a trait declaration carry the trait of the declaration
+    /// and no body; the lowering stage resolves them to the
+    /// implementation of the substituted self type.
+    pub methods: Arena<MethodDef>,
     /// The deduplicated worklist of generic instantiations.
     pub mono_queue: MonoQueue,
     /// The string and byte string literal storage of the bodies.
@@ -1203,21 +1214,26 @@ enum RegionPos {
 
 /// One lowered method or trait signature.
 #[derive(Clone, Copy)]
-struct MethodDef {
+pub struct MethodDef {
     /// The synthetic definition of the method.
-    def: DefId,
+    pub def: DefId,
     /// The declaring file.
-    file: FileId,
+    pub file: FileId,
     /// The declaring module.
-    module: ModuleId,
+    pub module: ModuleId,
     /// The method declaration.
-    item: FnItem,
+    pub item: FnItem,
     /// The implemented type for impl methods.
-    self_ty: TyId,
+    pub self_ty: TyId,
     /// The receiver form.
-    receiver: ReceiverForm,
+    pub receiver: ReceiverForm,
     /// The generic arity of the declaring implementation.
-    impl_types: u32,
+    pub impl_types: u32,
+    /// The trait whose declaration owns the method; present only for
+    /// the method rows of a trait declaration, whose body resolves to
+    /// the implementation of the substituted self type at the
+    /// lowering stage.
+    pub trait_decl: Option<DefId>,
 }
 
 /// The mutable state of one body under construction.
@@ -1486,6 +1502,7 @@ pub fn check_program(
         const_defs,
         constants: checker.constants,
         entry: checker.entry,
+        methods: checker.methods,
         mono_queue: checker.mono,
         strings: checker.strings,
     })
@@ -1615,7 +1632,11 @@ impl<'a, 'p> Checker<'a, 'p> {
         let module = data.module;
         match &item.kind {
             ItemKind::Struct(inner) => {
-                let type_params = TypeParams::none();
+                // The declared type parameters name the field types,
+                // so every field that spells a parameter lowers to the
+                // parameter type of the layout, mirroring the payload
+                // rule of the enumeration branch.
+                let type_params = TypeParams::collect(ast, inner.generics.types);
                 let count = ast.field_defs.iter_list(inner.fields).count() as u32;
                 if count as usize > MAX_FIELDS {
                     self.report(
@@ -2260,7 +2281,7 @@ impl<'a, 'p> Checker<'a, 'p> {
                     self.register_one_impl(position, data.module, file, item);
                 }
                 DefKind::Trait { file, item } => {
-                    self.register_one_trait(data.module, file, item);
+                    self.register_one_trait(position, data.module, file, item);
                 }
                 _ => {}
             }
@@ -2343,7 +2364,17 @@ impl<'a, 'p> Checker<'a, 'p> {
                 module,
                 kind: DefKind::Impl { file, item },
             };
-            self.register_method(def, data, ast, file, method, self_ty, &impl_types, receiver);
+            self.register_method(
+                def,
+                data,
+                ast,
+                file,
+                method,
+                self_ty,
+                &impl_types,
+                receiver,
+                None,
+            );
             method_defs.push(MethodRefInput {
                 name: method.name.sym,
                 def,
@@ -2372,7 +2403,13 @@ impl<'a, 'p> Checker<'a, 'p> {
     /// The module of the definition row of the trait names the module
     /// of every method row, so the bodies of the methods resolve their
     /// paths in the module that declared the trait.
-    fn register_one_trait(&mut self, module: ModuleId, file: FileId, item: Index<Item>) {
+    fn register_one_trait(
+        &mut self,
+        position: u32,
+        module: ModuleId,
+        file: FileId,
+        item: Index<Item>,
+    ) {
         let Some(ast) = self.files.get(file) else {
             return;
         };
@@ -2382,6 +2419,7 @@ impl<'a, 'p> Checker<'a, 'p> {
         let ItemKind::Trait(inner) = &node.kind else {
             return;
         };
+        let trait_def = DefId::from_position(position);
         let trait_types = TypeParams::collect(ast, inner.generics.types);
         for (_, method) in ast.fn_items.iter_list(inner.methods) {
             let def = DefId::from_position(self.program.defs.len() + self.methods.len());
@@ -2393,7 +2431,17 @@ impl<'a, 'p> Checker<'a, 'p> {
                 module,
                 kind: DefKind::Trait { file, item },
             };
-            self.register_method(def, data, ast, file, method, self.error_ty, &trait_types, receiver);
+            self.register_method(
+                def,
+                data,
+                ast,
+                file,
+                method,
+                self.error_ty,
+                &trait_types,
+                receiver,
+                Some(trait_def),
+            );
         }
     }
 
@@ -2414,6 +2462,7 @@ impl<'a, 'p> Checker<'a, 'p> {
         self_ty: TyId,
         outer_types: &TypeParams,
         receiver: ReceiverForm,
+        trait_decl: Option<DefId>,
     ) {
         let module = data.module;
         let item_type_params = TypeParams::collect(ast, method.generics.types);
@@ -2441,6 +2490,7 @@ impl<'a, 'p> Checker<'a, 'p> {
                 self_ty,
                 receiver,
                 impl_types: outer_types.count,
+                trait_decl,
             })
             .is_err()
         {
@@ -3851,13 +3901,19 @@ impl<'a, 'p> Checker<'a, 'p> {
 
     /// Binds the unresolved holes of one type to their defaults.
     ///
-    /// An integer literal hole defaults to `i32`, a float literal
-    /// hole defaults to `f64`, and a hole of no literal class is
-    /// ambiguous and records rule 401. The walk covers the composites
-    /// that carry holes of this pass slice.
+    /// An integer literal hole defaults to `i32` and a float literal
+    /// hole defaults to `f64`, so a literal settles once its value
+    /// position closes. A hole of no literal class stays open for a
+    /// later constraint: a later binding of the same hole, such as the
+    /// element push of a freshly built container, still decides it,
+    /// and a hole that stays open until the body finishes records
+    /// rule 401 there. The walk covers the composites that carry
+    /// holes of this pass slice.
     fn default_holes(&mut self, ty: TyId, span: Span) {
         if let Some(hole) = self.infer_hole(ty) {
-            self.bind_default(hole, span);
+            if self.body.vars[hole].kind != VarKind::Any {
+                self.bind_default(hole, span);
+            }
             return;
         }
         let mut children = [TyId::from_position(0); 8];
@@ -4509,14 +4565,17 @@ impl<'a, 'p> Checker<'a, 'p> {
                 span,
             );
         }
-        let unified = self.unify(lhs_ty, rhs_ty, span, 402);
+        let mut unified = self.unify(lhs_ty, rhs_ty, span, 402);
         if comparison
             && let Some(hole) = self.infer_hole(unified)
         {
             // The boolean result of a comparison does not carry the
             // operand type, so a literal hole of the operands defaults
-            // here; its node settles with the enclosing value.
+            // here; its node settles with the enclosing value. The
+            // bound hole resolves back before the shape test, so the
+            // default is the type the test observes.
             self.bind_default(hole, span);
+            unified = self.resolve_ty(unified);
         }
         let (shape_ok, code, message) = if arithmetic {
             (self.numeric_operand(unified), 402, "arithmetic requires numeric operands")
@@ -5923,12 +5982,18 @@ impl<'a, 'p> Checker<'a, 'p> {
                 self.push_pat(TypedPatKind::Binding { local, subpattern: sub }, ty, node.span)
             }
             PatKind::Variant { path, fields } => {
-                // EXPERIMENT: temporary local verification, reverted
-                // before the final state.
+                // A reference scrutinee matches through the reference:
+                // the variant test reads the referenced enumeration and
+                // every payload binding is a reference of the payload,
+                // so the arm body dereferences it explicitly.
+                let (matched_ty, through_ref) = match self.arena.get(ty) {
+                    Some(Ty::Ref { inner, .. }) => (self.resolve_ty(*inner), true),
+                    _ => (ty, false),
+                };
                 let Some((adt, index)) = self.pattern_variant(path, node.span) else {
                     return self.push_pat(TypedPatKind::Wild, self.error_ty, node.span);
                 };
-                let Some(Ty::Adt { adt: scrut_adt, args }) = self.arena.get(ty) else {
+                let Some(Ty::Adt { adt: scrut_adt, args }) = self.arena.get(matched_ty) else {
                     return self.push_pat(TypedPatKind::Wild, self.error_ty, node.span);
                 };
                 let args = *args;
@@ -5940,11 +6005,20 @@ impl<'a, 'p> Checker<'a, 'p> {
                 };
                 let mut payloads = [self.error_ty; 8];
                 let mut payload_count = 0usize;
-                for payload in self.layouts.variant_payloads(variant) {
+                let raw: Vec<_> = self
+                    .layouts
+                    .variant_payloads(variant)
+                    .collect();
+                for payload in raw {
                     if payload_count == payloads.len() {
                         break;
                     }
-                    payloads[payload_count] = self.substituted_arg(payload, args);
+                    let payload = self.substituted_arg(payload, args);
+                    payloads[payload_count] = if through_ref {
+                        self.fresh_ref_of(payload, false)
+                    } else {
+                        payload
+                    };
                     payload_count += 1;
                 }
                 let mut sources = [PatId::from_position(0); 8];
@@ -5981,9 +6055,140 @@ impl<'a, 'p> Checker<'a, 'p> {
                     node.span,
                 )
             }
-            PatKind::Struct { .. } | PatKind::Tuple(_) => {
-                // Extended in the pattern pass.
-                self.push_pat(TypedPatKind::Wild, self.error_ty, node.span)
+            PatKind::Struct { path, fields } => {
+                // A reference scrutinee matches through the reference,
+                // like the variant pattern: the field bindings of a
+                // referenced structure are references of the fields.
+                let (matched_ty, through_ref) = match self.arena.get(ty) {
+                    Some(Ty::Ref { inner, .. }) => (self.resolve_ty(*inner), true),
+                    _ => (ty, false),
+                };
+                let Some(def) = self.pattern_struct(path, node.span) else {
+                    return self.push_pat(TypedPatKind::Wild, self.error_ty, node.span);
+                };
+                let Some(Ty::Adt { adt: scrut_adt, args }) = self.arena.get(matched_ty) else {
+                    return self.push_pat(TypedPatKind::Wild, self.error_ty, node.span);
+                };
+                let args = *args;
+                if *scrut_adt != def {
+                    return self.push_pat(TypedPatKind::Wild, self.error_ty, node.span);
+                }
+                let mut rows = [(Symbol::from_ordinal(0), self.error_ty); MAX_FIELDS];
+                let mut row_count = 0usize;
+                if let Some(field_rows) = self.layouts.struct_fields(def) {
+                    for row in field_rows {
+                        if row_count == rows.len() {
+                            break;
+                        }
+                        rows[row_count] = (row.name, row.ty);
+                        row_count += 1;
+                    }
+                }
+                let placeholder = ast::Ident {
+                    sym: Symbol::from_ordinal(0),
+                    span: node.span,
+                };
+                let mut sources = [(placeholder, PatId::from_position(0)); MAX_FIELDS];
+                let mut field_count = 0usize;
+                for (_, field) in self.body.tree().pat_fields.iter_list(fields) {
+                    if field_count == sources.len() {
+                        break;
+                    }
+                    sources[field_count] = (field.name, field.pattern);
+                    field_count += 1;
+                }
+                let mut ids = [TypedPatFieldId::from_position(0); MAX_FIELDS];
+                let mut written = 0usize;
+                for position in 0..field_count {
+                    let (name, source) = sources[position];
+                    let Some(ordinal) = (0..row_count)
+                        .map(|index| (index, rows[index].0))
+                        .find(|(_, spelled)| *spelled == name.sym)
+                        .map(|(index, _)| index)
+                    else {
+                        let shown = NameShow { name: name.sym, interner: self.interner };
+                        self.report(
+                            442,
+                            name.span,
+                            format_args!("the structure has no field `{shown}`"),
+                        );
+                        let _ = self.check_pat(source, self.error_ty, mutable);
+                        continue;
+                    };
+                    let field_ty = self.substituted_arg(rows[ordinal].1, args);
+                    let field_ty = if through_ref {
+                        self.fresh_ref_of(field_ty, false)
+                    } else {
+                        field_ty
+                    };
+                    let sub = self.check_pat(source, field_ty, mutable);
+                    match self.body.pat_fields.try_push(TypedPatField {
+                        index: ordinal as u32,
+                        pattern: sub,
+                    }) {
+                        Ok(row) => ids[written] = row,
+                        Err(_) => {
+                            self.storage_failed(node.span);
+                            return self.push_pat(TypedPatKind::Wild, self.error_ty, node.span);
+                        }
+                    }
+                    written += 1;
+                }
+                let Some(field_run) = self.pat_field_id_run(&ids[..written], node.span) else {
+                    return self.push_pat(TypedPatKind::Wild, self.error_ty, node.span);
+                };
+                self.push_pat(TypedPatKind::Struct { adt: def, fields: field_run }, ty, node.span)
+            }
+            PatKind::Tuple(elements) => {
+                let (matched_ty, through_ref) = match self.arena.get(ty) {
+                    Some(Ty::Ref { inner, .. }) => (self.resolve_ty(*inner), true),
+                    _ => (ty, false),
+                };
+                let mut sources = [PatId::from_position(0); 8];
+                let mut source_count = 0usize;
+                for (element, _) in self.body.tree().pats.iter_list(elements) {
+                    if source_count == sources.len() {
+                        break;
+                    }
+                    sources[source_count] = element;
+                    source_count += 1;
+                }
+                let mut element_tys = [self.error_ty; 8];
+                let mut element_count = 0usize;
+                if let Some(Ty::Tuple(list)) = self.arena.get(matched_ty) {
+                    for (_, element) in self.arena.iter_list(*list) {
+                        if element_count == element_tys.len() {
+                            break;
+                        }
+                        element_tys[element_count] = *element;
+                        element_count += 1;
+                    }
+                }
+                if element_count != source_count {
+                    self.report(
+                        402,
+                        node.span,
+                        format_args!(
+                            "the tuple pattern binds {} of {} elements",
+                            source_count, element_count
+                        ),
+                    );
+                }
+                let mut ids = [TypedPatId::from_position(0); 8];
+                for position in 0..source_count.min(element_count) {
+                    let element = element_tys[position];
+                    let element = if through_ref {
+                        self.fresh_ref_of(element, false)
+                    } else {
+                        element
+                    };
+                    ids[position] = self.check_pat(sources[position], element, mutable);
+                }
+                let Some(run) = self.pat_id_run(&ids[..source_count.min(element_count)], node.span)
+                else {
+                    return self.push_pat(TypedPatKind::Wild, self.error_ty, node.span);
+                };
+                self.push_pat(TypedPatKind::Tuple(run), ty, node.span)
             }
         }
     }
@@ -6099,10 +6304,11 @@ impl<'a, 'p> Checker<'a, 'p> {
     /// the type parameters of the item and unifies with the inferred
     /// type; without an annotation the inferred type stands. At let
     /// finish, an unconstrained integer hole defaults to `i32` and a
-    /// float hole to `f64`, while a hole of no class is ambiguous and
-    /// records rule 401. A refutable pattern records rule 428, and the
-    /// mutability of the declaration applies to every binding of the
-    /// pattern.
+    /// float hole to `f64`, while a hole of no class stays open for a
+    /// later constraint of the binding and records rule 401 at body
+    /// finish when no constraint arrives. A refutable pattern records
+    /// rule 428, and the mutability of the declaration applies to
+    /// every binding of the pattern.
     ///
     /// # Errors
     ///
@@ -6118,7 +6324,9 @@ impl<'a, 'p> Checker<'a, 'p> {
         annotation: Option<TypeId>,
         value: ExprId,
         span: Span,
-    ) -> Result<TypedStmtId, ()> {        let value_id = self.check_expr(value);        let value_span = self
+    ) -> Result<TypedStmtId, ()> {
+        let mut value_id = self.check_expr(value);
+        let value_span = self
             .body
             .tree()
             .exprs
@@ -6131,7 +6339,17 @@ impl<'a, 'p> Checker<'a, 'p> {
             .map_or(self.error_ty, |node| node.ty);
         if let Some(annotation) = annotation {
             let annotation_ty = self.lower_annotation(annotation);
-            ty = self.unify(annotation_ty, ty, value_span, 402);
+            match self.coerce_value(value_id, annotation_ty, ty, value_span) {
+                Some(coerced) => {
+                    // An implicit coercion satisfies the annotation, so
+                    // the binding carries the annotated type.
+                    value_id = coerced;
+                    ty = annotation_ty;
+                }
+                None => {
+                    ty = self.unify(annotation_ty, ty, value_span, 402);
+                }
+            }
         }
         self.default_holes(ty, value_span);
         ty = self.resolve_ty(ty);
@@ -6149,8 +6367,58 @@ impl<'a, 'p> Checker<'a, 'p> {
             );
         }
         let pat_id = self.check_pat(pattern, ty, mutable);
-        let local = self.first_bound_local(pat_id);        self.settle_value(value, value_id);
+        let local = self.first_bound_local(pat_id);
+        self.settle_value(value, value_id);
         self.push_stmt(TypedStmt::Let { local, pattern: pat_id, value: value_id }, span)
+    }
+
+    /// Coerces one value expression to one expected type.
+    ///
+    /// # How It Works
+    ///
+    /// The implicit coercions of version 0.1 both rebind a reference:
+    /// a reference to an array coerces to a reference of its slice,
+    /// and a reference to a concrete type coerces to a reference of
+    /// the dynamic dispatch form of one of its traits. The walk
+    /// resolves both types first; a pair that names no coercion
+    /// answers `None`, so the caller keeps the unification with its
+    /// own rule code.
+    fn coerce_value(
+        &mut self,
+        value_id: TypedExprId,
+        expected: TyId,
+        found: TyId,
+        span: Span,
+    ) -> Option<TypedExprId> {
+        let expected = self.resolve_ty(expected);
+        let found = self.resolve_ty(found);
+        if matches!(self.arena.get(expected), Some(Ty::Error))
+            || matches!(self.arena.get(found), Some(Ty::Error))
+        {
+            return None;
+        }
+        let (Some(Ty::Ref { inner: exp_inner, .. }), Some(Ty::Ref { inner: found_inner, .. })) =
+            (self.arena.get(expected), self.arena.get(found))
+        else {
+            return None;
+        };
+        let (exp_inner, found_inner) = (*exp_inner, *found_inner);
+        // A reference of the dynamic dispatch form accepts every
+        // reference of a concrete type.
+        if matches!(self.arena.get(exp_inner), Some(Ty::Dyn { .. }))
+            && !matches!(self.arena.get(found_inner), Some(Ty::Dyn { .. }))
+        {
+            return Some(self.push_expr(TypedExprKind::CoerceDyn(value_id), expected, span));
+        }
+        // A slice reference accepts the reference of an array of the
+        // same element.
+        if let (Some(Ty::Slice(element)), Some(Ty::Array { element: found_element, .. })) =
+            (self.arena.get(exp_inner), self.arena.get(found_inner))
+            && ty_eq(*element, *found_element, &self.arena)
+        {
+            return Some(self.push_expr(TypedExprKind::CoerceSlice(value_id), expected, span));
+        }
+        None
     }
 
     /// Lowers the type annotation of one let binding.
@@ -6214,7 +6482,9 @@ impl<'a, 'p> Checker<'a, 'p> {
     /// Returns the first bound local of one typed pattern.
     ///
     /// The declaration order of the pattern decides which binding is
-    /// first; a pattern that binds nothing reports [`NO_LOCAL`].
+    /// first; a pattern that binds nothing reports [`NO_LOCAL`]. The
+    /// composite forms walk their fields in ordinal order, so the
+    /// first binding of the first field wins.
     fn first_bound_local(&self, pat: TypedPatId) -> u32 {
         let Some(node) = self.body.pats.get(pat) else {
             return NO_LOCAL;
@@ -6227,10 +6497,43 @@ impl<'a, 'p> Checker<'a, 'p> {
                     subpattern.map_or(NO_LOCAL, |sub| self.first_bound_local(sub))
                 }
             }
-            // Extended in the pattern pass: the composite walks arrive
-            // once the handle runs of their fields are stored.
+            TypedPatKind::Variant { fields, .. } | TypedPatKind::Struct { fields, .. } => self
+                .first_bound_field_local(*fields),
+            TypedPatKind::Tuple(elements) => {
+                for (_, element) in self.body.pat_ids.iter_list(*elements) {
+                    let bound = self.first_bound_local(*element);
+                    if bound != NO_LOCAL {
+                        return bound;
+                    }
+                }
+                NO_LOCAL
+            }
             _ => NO_LOCAL,
         }
+    }
+
+    /// Returns the first bound local of one run of pattern fields.
+    fn first_bound_field_local(&self, fields: List<TypedPatFieldId>) -> u32 {
+        let mut firsts = [(0u32, TypedPatId::from_position(0)); MAX_FIELDS];
+        let mut count = 0usize;
+        for (_, field) in self.body.pat_field_ids.iter_list(fields) {
+            if count == firsts.len() {
+                break;
+            }
+            let Some(row) = self.body.pat_fields.get(*field) else {
+                continue;
+            };
+            firsts[count] = (row.index, row.pattern);
+            count += 1;
+        }
+        firsts.sort_unstable_by_key(|pair| pair.0);
+        for (_, pattern) in &firsts[..count] {
+            let bound = self.first_bound_local(*pattern);
+            if bound != NO_LOCAL {
+                return bound;
+            }
+        }
+        NO_LOCAL
     }
 
     /// Checks one block of the active body and pushes its typed form.
@@ -6551,12 +6854,64 @@ impl<'a, 'p> Checker<'a, 'p> {
                 self.poison_expr(span)
             }
             Err(_) => {
+                // A path whose head names a data type resolves its
+                // associated functions through the implementation
+                // table, like the builtin type heads above.
+                if count >= 2
+                    && let Some(call) = self.check_type_assoc_call(&buffer[..count], args, span)
+                {
+                    return call;
+                }
                 // The resolver recorded the rejection; the session flag
                 // follows it.
                 self.failed = true;
                 self.poison_expr(span)
             }
         }
+    }
+
+    /// Checks one associated function call on a data type head.
+    ///
+    /// # How It Works
+    ///
+    /// The head segment resolves on its own; a struct or enum
+    /// definition serves the lookup, which scans the implementation
+    /// records for a method of the name whose receiver form is
+    /// static, so the remaining path segment names the associated
+    /// function and the call checks like a plain function call. Every
+    /// other head leaves the resolution to the recorded rejection of
+    /// the caller.
+    fn check_type_assoc_call(
+        &mut self,
+        segments: &[Symbol],
+        args: List<ast::Expr>,
+        span: Span,
+    ) -> Option<TypedExprId> {
+        let module = self.body.module;
+        // The head query records no diagnostic of its own: the caller
+        // keeps the rejection of the full path.
+        let head = resolve_path(
+            self.interner,
+            self.program,
+            self.registry,
+            module,
+            &segments[..1],
+            span,
+            &mut Diagnostics::new(),
+        );
+        let Ok(Res::Item(def)) = head else {
+            return None;
+        };
+        let data = self.program.def(def)?;
+        if !matches!(data.kind, DefKind::Struct { .. } | DefKind::Enum { .. }) {
+            return None;
+        }
+        let (method, form) = self.impls.method_of_adt(def, &self.arena, segments[1])?;
+        if form != ReceiverForm::Static {
+            // Only a static method belongs to the path call syntax.
+            return None;
+        }
+        Some(self.check_fn_call(method, args, span))
     }
 
     /// Checks one call through a local of the active body.
@@ -6722,8 +7077,7 @@ impl<'a, 'p> Checker<'a, 'p> {
         let mut arg_ids = [TypedExprId::from_position(0); MAX_ARGS];
         for position in 0..source_count {
             let arg = sources[position];
-            let id = self.check_expr(arg);
-            arg_ids[position] = id;
+            let mut id = self.check_expr(arg);
             let arg_span = self
                 .body
                 .tree()
@@ -6733,11 +7087,16 @@ impl<'a, 'p> Checker<'a, 'p> {
             if position < param_count {
                 let param = params[position];
                 let ty = self.typed_ty(id);
+                if let Some(coerced) = self.coerce_value(id, param, ty, arg_span) {
+                    id = coerced;
+                }
+                let ty = self.typed_ty(id);
                 self.fit_argument(param, ty, arg_span, &mut subst);
                 self.check_move_argument(id, param, arg_span);
             } else {
                 self.default_holes(self.typed_ty(id), arg_span);
             }
+            arg_ids[position] = id;
             self.settle_value(arg, id);
         }
         let result = self.sigs.sig(def).map_or(self.error_ty, |sig| sig.result);
@@ -7783,6 +8142,7 @@ impl<'a, 'p> Checker<'a, 'p> {
                 self.builtin_container_of(BuiltinId::String, self.container_args(container))
             }
             BuiltinFn::StringTryPushStr => self.unit_result(),
+            BuiltinFn::StringPushStr => self.arena.intern(Ty::Unit).unwrap_or(self.error_ty),
             BuiltinFn::StringAsStr => {
                 let str_ty = self.arena.intern(Ty::Str).unwrap_or(self.error_ty);
                 self.fresh_ref_of(str_ty, false)
@@ -7825,8 +8185,8 @@ impl<'a, 'p> Checker<'a, 'p> {
     /// their construction, growth, lookup, and observation
     /// operations, and every row pairs the method name with the
     /// receiver form it borrows with. Arrays and slices expose their
-    /// iterator constructor, whose receiver must reference the
-    /// elements.
+    /// iterator constructor and their recoverable lookup, whose
+    /// receiver must reference the elements.
     fn builtin_container_method(
         &self,
         container: TyId,
@@ -7848,6 +8208,7 @@ impl<'a, 'p> Checker<'a, 'p> {
             Some(Ty::Builtin { id: BuiltinId::String, .. }) => match spelled {
                 "from_str_in" => Some((BuiltinFn::StringFromStrIn, ReceiverForm::ByValue)),
                 "try_push_str" => Some((BuiltinFn::StringTryPushStr, ReceiverForm::Exclusive)),
+                "push_str" => Some((BuiltinFn::StringPushStr, ReceiverForm::Exclusive)),
                 "as_str" => Some((BuiltinFn::StringAsStr, ReceiverForm::Shared)),
                 "len" => Some((BuiltinFn::StringLen, ReceiverForm::Shared)),
                 _ => None,
@@ -7873,6 +8234,8 @@ impl<'a, 'p> Checker<'a, 'p> {
             },
             Some(Ty::Array { .. } | Ty::Slice(_)) => match spelled {
                 "iter" => Some((BuiltinFn::SliceIterFromArray, ReceiverForm::Shared)),
+                "get" => Some((BuiltinFn::VecGet, ReceiverForm::Shared)),
+                "get_mut" => Some((BuiltinFn::VecGetMut, ReceiverForm::Exclusive)),
                 _ => None,
             },
             _ => None,
@@ -8208,16 +8571,21 @@ impl<'a, 'p> Checker<'a, 'p> {
     /// the method resolves inside the trait declaration by name, and
     /// the typed call keeps the receiver in the callee node and
     /// passes only the remaining arguments. Every other receiver
-    /// resolves the method through the coherence table, an inherent
+    /// resolves the method through the coherence table with the
+    /// referenced type of the receiver, because one reference level is
+    /// stripped and the receiver adaptation of the found form serves
+    /// the reference receiver directly. The lookup tries an inherent
     /// implementation first, then the trait implementations of the
-    /// named traits. The receiver adapts to the receiver form of the
-    /// method: a reference receiver serves directly when its
-    /// mutability fits, and a value receiver is wrapped in a typed
-    /// borrow of the form. The receiver is the first parameter of the
-    /// method signature, the remaining parameters pair with the
-    /// arguments, and the recorded substitution of the call site
-    /// produces the result type and reaches the monomorphization
-    /// worklist of a generic method.
+    /// named traits, and then the trait bounds of a type parameter
+    /// receiver, whose method row comes from the trait declaration.
+    /// The receiver adapts to the receiver form of the method: a
+    /// reference receiver serves directly when its mutability fits,
+    /// and a value receiver is wrapped in a typed borrow of the form.
+    /// The receiver is the first parameter of the method signature,
+    /// the remaining parameters pair with the arguments, and the
+    /// recorded substitution of the call site produces the result
+    /// type and reaches the monomorphization worklist of a generic
+    /// method.
     ///
     /// # Errors
     ///
@@ -8251,10 +8619,19 @@ impl<'a, 'p> Checker<'a, 'p> {
                 ));
             }
         }
+        // A method of the referenced type serves a reference receiver:
+        // the lookup strips one reference level, because the receiver
+        // adaptation of the found form reborrows the value receiver and
+        // serves a reference receiver directly.
+        let lookup_ty = match self.arena.get(receiver_ty) {
+            Some(Ty::Ref { inner, .. }) => self.resolve_ty(*inner),
+            _ => receiver_ty,
+        };
         let found = self
             .impls
-            .inherent_method(receiver_ty, &self.arena, name)
-            .or_else(|| self.find_trait_impl_method(receiver_ty, name));
+            .inherent_method(lookup_ty, &self.arena, name)
+            .or_else(|| self.find_trait_impl_method(lookup_ty, name))
+            .or_else(|| self.find_bound_method(lookup_ty, name));
         let (def, form) = found?;
         if form == ReceiverForm::Static {
             // A static method belongs to the path call syntax.
@@ -8310,8 +8687,7 @@ impl<'a, 'p> Checker<'a, 'p> {
         self.fit_argument(params[0], receiver_arg_ty, span, &mut subst);
         for position in 0..source_count {
             let arg = sources[position];
-            let id = self.check_expr(arg);
-            arg_ids[position] = id;
+            let mut id = self.check_expr(arg);
             let arg_span = self
                 .body
                 .tree()
@@ -8321,11 +8697,16 @@ impl<'a, 'p> Checker<'a, 'p> {
             if position + 1 < param_count {
                 let param = params[position + 1];
                 let ty = self.typed_ty(id);
+                if let Some(coerced) = self.coerce_value(id, param, ty, arg_span) {
+                    id = coerced;
+                }
+                let ty = self.typed_ty(id);
                 self.fit_argument(param, ty, arg_span, &mut subst);
                 self.check_move_argument(id, param, arg_span);
             } else {
                 self.default_holes(self.typed_ty(id), arg_span);
             }
+            arg_ids[position] = id;
             self.settle_value(arg, id);
         }
         let ty = self.substitute_type(result, &subst);
@@ -8497,6 +8878,54 @@ impl<'a, 'p> Checker<'a, 'p> {
                 }
             }
             position += 1;
+        }
+        None
+    }
+
+    /// Finds one method of a type parameter through its trait bounds.
+    ///
+    /// # How It Works
+    ///
+    /// The receiver names a type parameter of the checked item, so no
+    /// implementation table holds its methods. Every trait bound of
+    /// the parameter is walked in declaration order and its declared
+    /// methods match by name; the found row is the declaration row
+    /// of the trait, whose signature drives the call and whose body
+    /// resolves to the implementation of the substituted self type
+    /// at the lowering stage.
+    fn find_bound_method(&self, lookup_ty: TyId, name: Symbol) -> Option<(DefId, ReceiverForm)> {
+        let Some(Ty::Param(ordinal)) = self.arena.get(lookup_ty) else {
+            return None;
+        };
+        for bound in &self.body.bounds {
+            if bound.ordinal != *ordinal {
+                continue;
+            }
+            let TraitId::User(trait_def) = bound.trait_id else {
+                continue;
+            };
+            let Some(data) = self.program.def(trait_def) else {
+                continue;
+            };
+            let DefKind::Trait { file, item } = data.kind else {
+                continue;
+            };
+            let Some(ast) = self.files.get(file) else {
+                continue;
+            };
+            let Some(node) = ast.items_arena.get(item) else {
+                continue;
+            };
+            let ItemKind::Trait(inner) = &node.kind else {
+                continue;
+            };
+            for (_, method) in ast.fn_items.iter_list(inner.methods) {
+                if method.name.sym == name
+                    && let Some(row) = self.trait_method_row(file, method.span)
+                {
+                    return Some((row.def, row.receiver));
+                }
+            }
         }
         None
     }
@@ -9096,7 +9525,9 @@ fn builtin_method_plan(func: BuiltinFn) -> (usize, [ArgCheck; 2]) {
             (0, [ArgCheck::Plain, ArgCheck::Plain])
         }
         BuiltinFn::StringFromStrIn => (2, [ArgCheck::Str, ArgCheck::Allocator]),
-        BuiltinFn::StringTryPushStr => (1, [ArgCheck::Str, ArgCheck::Plain]),
+        BuiltinFn::StringTryPushStr | BuiltinFn::StringPushStr => {
+            (1, [ArgCheck::Str, ArgCheck::Plain])
+        }
         BuiltinFn::StringAsStr | BuiltinFn::StringLen => {
             (0, [ArgCheck::Plain, ArgCheck::Plain])
         }
@@ -9330,6 +9761,38 @@ impl<'a, 'p> Checker<'a, 'p> {
         };
         if missing {
             self.report(424, span, format_args!("the match does not cover every variant"));
+        }
+    }
+
+    /// Resolves one struct pattern path to its structure definition.
+    ///
+    /// # Errors
+    ///
+    /// Records rule 442 when the path names no structure; the caller
+    /// poisons the pattern.
+    fn pattern_struct(&mut self, path: PathId, span: Span) -> Option<DefId> {
+        let node = self.body.tree().paths.get(path).copied()?;
+        let mut buffer = [Symbol::from_ordinal(0); 16];
+        let count = self.path_symbols(self.body.tree(), node.segments, &mut buffer)?;
+        let module = self.body.module;
+        let resolution = resolve_path(
+            self.interner,
+            self.program,
+            self.registry,
+            module,
+            &buffer[..count],
+            span,
+            self.diags,
+        );
+        match resolution {
+            Ok(Res::Item(def))
+                if self.program.def(def).is_some_and(|data| {
+                    matches!(data.kind, DefKind::Struct { .. })
+                }) =>
+            {
+                Some(def)
+            }
+            _ => None,
         }
     }
 
@@ -9938,17 +10401,19 @@ impl<'a, 'p> Checker<'a, 'p> {
     /// # How It Works
     ///
     /// The operand must carry the prelude option or result of the
-    /// same enumeration as the function result: the payload of the
-    /// carrying variant unifies with the result payload, and the
-    /// error of a result unifies with the result error. The value of
-    /// the propagation is the payload type, and the failing variant
-    /// travels to the caller through the function result.
+    /// same enumeration as the function result: the failing variant
+    /// of the operand travels to the caller through the function
+    /// result, so the error of a result unifies with the result
+    /// error, while an option fails through its payload-less
+    /// variant. The value of the propagation is the carried payload
+    /// of the carrying variant, which places no claim on the result
+    /// payload: the binding around the propagation decides it.
     ///
     /// # Errors
     ///
     /// Records rule 443 when the operand and the result carry no
-    /// matching enumeration pair and rule 437 when a payload or error
-    /// disagrees with the function result.
+    /// matching enumeration pair and rule 437 when the error of a
+    /// result disagrees with the function result.
     ///
     /// # Panics
     ///
@@ -9966,23 +10431,24 @@ impl<'a, 'p> Checker<'a, 'p> {
         let result_pair = is_result_adt(inner_ty, &self.arena, self.program, self.interner)
             && is_result_adt(result_ty, &self.arena, self.program, self.interner);
         let payload = if option_pair {
-            match (
-                self.variant_field_ty(inner_ty, 0, 0),
-                self.variant_field_ty(result_ty, 0, 0),
-            ) {
-                (Some(carried), Some(expected)) => self.unify(expected, carried, span, 437),
+            match self.variant_field_ty(inner_ty, 0, 0) {
+                Some(carried) => carried,
                 _ => self.error_ty,
             }
         } else if result_pair {
             match (
                 self.variant_field_ty(inner_ty, 0, 0),
-                self.variant_field_ty(result_ty, 0, 0),
                 self.variant_field_ty(inner_ty, 1, 0),
                 self.variant_field_ty(result_ty, 1, 0),
             ) {
-                (Some(carried), Some(expected), Some(carried_error), Some(expected_error)) => {
+                (Some(carried), Some(carried_error), Some(expected_error)) => {
+                    // The propagation forwards the failing variant of
+                    // the operand as the function result, so the error
+                    // types must agree. The carried payload travels as
+                    // the value of the propagation and places no claim
+                    // on the result payload, which may differ freely.
                     let _ = self.unify(expected_error, carried_error, span, 437);
-                    self.unify(expected, carried, span, 437)
+                    carried
                 }
                 _ => self.error_ty,
             }
@@ -10128,6 +10594,24 @@ impl<'a, 'p> Checker<'a, 'p> {
         let start = self.body.pat_field_ids.next_index();
         for id in ids {
             if self.body.pat_field_ids.try_push(*id).is_err() {
+                self.storage_failed(span);
+                return None;
+            }
+        }
+        let count = u32::try_from(ids.len()).unwrap_or(u32::MAX);
+        Some(List::from_positions(start, count))
+    }
+
+    /// Writes one run of pattern identifiers after its children.
+    ///
+    /// # Errors
+    ///
+    /// Records the driver class code 800 when the run cannot be
+    /// stored; the caller poisons the construction.
+    fn pat_id_run(&mut self, ids: &[TypedPatId], span: Span) -> Option<List<TypedPatId>> {
+        let start = self.body.pat_ids.next_index();
+        for id in ids {
+            if self.body.pat_ids.try_push(*id).is_err() {
                 self.storage_failed(span);
                 return None;
             }

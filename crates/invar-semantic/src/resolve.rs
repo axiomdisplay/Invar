@@ -960,10 +960,11 @@ pub fn resolve_path(
 /// starting module, then the builtin the segment spells, and otherwise
 /// marks a local. A multi segment path binds its first segment in
 /// this order: an import binding, an item of the starting module, a
-/// top level module of the root, a builtin root name, and a builtin
-/// type name, whose associated functions the type checker resolves.
-/// The remaining segments then walk modules and items or complete
-/// through the builtin registry.
+/// child module of the starting module, a top level module of the
+/// root, a builtin root name, and a builtin type name, whose
+/// associated functions the type checker resolves. The remaining
+/// segments then walk modules and items or complete through the
+/// builtin registry.
 fn resolve_full(
     interner: &Interner,
     program: &Program,
@@ -1056,6 +1057,13 @@ fn resolve_full(
     }
     if let Some(def) = program.def_in_module(from_module, first) {
         return walk.finish_item(diags, def, rest);
+    }
+    // A child module of the starting module names the module itself,
+    // so an inline module of the current file serves its items, and
+    // the walk reports the visibility of a private item with its own
+    // code.
+    if let Some(module) = program.child_module(from_module, first) {
+        return walk.walk_module(diags, module, rest);
     }
     if let Some(module) = program.child_module(program.root_module(), first) {
         return walk.walk_module(diags, module, rest);

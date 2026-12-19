@@ -1794,6 +1794,16 @@ impl<'m, 'h> Machine<'m, 'h> {
                 let values = self.eval_builtin_args(args)?;
                 self.builtin_string_try_push_str(&values)
             }
+            BuiltinFn::StringPushStr => {
+                let values = self.eval_builtin_args(args)?;
+                match self.builtin_string_try_push_str(&values)? {
+                    Value::Enum { variant: 0, .. } => Ok(Value::Unit),
+                    // The abstract machine models no recoverable
+                    // failure of the trapping append, so a growth the
+                    // modeled heap cannot serve is a defect.
+                    _ => Err(internal("a string growth beyond the modeled heap")),
+                }
+            }
             BuiltinFn::StringAsStr => {
                 let values = self.eval_builtin_args(args)?;
                 let refer = receiver_ref(&values, "as_str")?;

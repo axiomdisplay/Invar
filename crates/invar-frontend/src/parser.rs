@@ -148,6 +148,7 @@
 //! | 219 | an array length that is not a literal or constant path |
 //! | 220 | a missing comma between match arms |
 //! | 221 | an item declaration inside a block |
+//! | 222 | a block that holds more statements than the modeled bound |
 //!
 //! # Testing
 //!
@@ -222,6 +223,14 @@ enum Bail {
     /// Arena capacity ran out before a diagnostic could be recorded.
     Exhausted,
 }
+
+/// Maximum number of statements of one block.
+///
+/// One block buffers its statements in a fixed stack array before
+/// they land in the statement arena, so the bound keeps the buffer a
+/// stack allocation; it mirrors the statement bound of the semantic
+/// stage, which rejects the same overflow with its own code.
+const MAX_BLOCK_STMTS: usize = 64;
 
 /// Where a function declaration may appear.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1989,11 +1998,18 @@ impl Parser<'_> {
     /// `while`, `loop`, `for`, `match`, or a bare block) may close a
     /// statement without a semicolon, like Rust blocks. A final
     /// expression without a semicolon is the tail of the block.
+    ///
+    /// The statements of the block are buffered first and land in the
+    /// statement arena only when the closing brace arrives: parsing
+    /// one statement may parse nested blocks, whose statements push
+    /// into the same arena, so an immediate push would leave the run
+    /// of this block non consecutive. The buffered run is written
+    /// after every child, which keeps every block run dense.
     fn parse_block(&mut self) -> Result<BlockId, Bail> {
         let start = self.current_span();
         self.advance();
-        let stmt_start = self.stmts.next_index();
-        let mut count = 0u32;
+        let mut stmts = [None; MAX_BLOCK_STMTS];
+        let mut count = 0usize;
         let mut tail = None;
         loop {
             if self.at_punct(Punct::RBrace) {
@@ -2006,7 +2022,10 @@ impl Parser<'_> {
             match self.kind() {
                 TokenKind::Keyword(Keyword::Let) => {
                     let stmt = self.parse_let_stmt()?;
-                    self.stmts.try_push(stmt).map_err(|_| Bail::Exhausted)?;
+                    if count == stmts.len() {
+                        return Err(self.statement_bound(start.to(self.prev_span)));
+                    }
+                    stmts[count] = Some(stmt);
                     count += 1;
                 }
                 TokenKind::Keyword(
@@ -2052,8 +2071,7 @@ impl Parser<'_> {
                 _ => {
                     let expr = self.parse_expr(true)?;
                     if self.eat_punct(Punct::Semi) {
-                        let span = self.current_span();
-                        let _ = span;
+                        let span = fetched(&self.exprs, expr).span.to(self.prev_span);
                         let stmt = Stmt {
                             kind: StmtKind::ExprStmt {
                                 expr,
@@ -2061,7 +2079,10 @@ impl Parser<'_> {
                             },
                             span,
                         };
-                        self.stmts.try_push(stmt).map_err(|_| Bail::Exhausted)?;
+                        if count == stmts.len() {
+                            return Err(self.statement_bound(span));
+                        }
+                        stmts[count] = Some(stmt);
                         count += 1;
                     } else if self.at_punct(Punct::RBrace) {
                         tail = Some(expr);
@@ -2076,7 +2097,10 @@ impl Parser<'_> {
                             },
                             span,
                         };
-                        self.stmts.try_push(stmt).map_err(|_| Bail::Exhausted)?;
+                        if count == stmts.len() {
+                            return Err(self.statement_bound(span));
+                        }
+                        stmts[count] = Some(stmt);
                         count += 1;
                     } else {
                         return Err(self.expected("`;` or `}` after the expression"));
@@ -2085,13 +2109,37 @@ impl Parser<'_> {
             }
         }
         let span = start.to(self.prev_span);
+        let stmt_start = self.stmts.next_index();
+        for position in 0..count {
+            // A buffered slot is always written before the bound test
+            // raises, so the placeholder never reaches the arena; the
+            // fallback keeps the arena push total over future changes.
+            let stmt = stmts[position].unwrap_or(Stmt {
+                kind: StmtKind::ExprStmt {
+                    expr: ExprId::from_position(0),
+                    has_semicolon: true,
+                },
+                span,
+            });
+            self.stmts.try_push(stmt).map_err(|_| Bail::Exhausted)?;
+        }
+        let stmt_count = u32::try_from(count).map_err(|_| Bail::Exhausted)?;
         self.blocks
             .try_push(Block {
-                stmts: List::from_positions(stmt_start, count),
+                stmts: List::from_positions(stmt_start, stmt_count),
                 tail,
                 span,
             })
             .map_err(|_| Bail::Exhausted)
+    }
+
+    /// Reports the modeled statement bound of one block.
+    fn statement_bound(&mut self, span: Span) -> Bail {
+        self.syntax_error(
+            222,
+            span,
+            format_args!("a block holds more than {} statements", MAX_BLOCK_STMTS),
+        )
     }
 
     /// Parses one `let` statement with a required initializer.

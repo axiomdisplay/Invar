@@ -104,7 +104,7 @@ use invar_diagnostics::{Diagnostics, Reported, Span};
 
 use crate::builtins::{BuiltinId, is_allocator_trait, is_marker_trait};
 use crate::resolve::DefId;
-use crate::types::{CopyTable, Ty, TyArena, TyId, is_copy, ty_eq};
+use crate::types::{CopyTable, Ty, TyArena, TyId, is_copy, ty_eq, ty_eq_mod_regions};
 
 /// Identifies a trait: a user trait definition or a builtin trait.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -352,6 +352,9 @@ impl ImplTable {
 
     /// Finds the record implementing a trait for a self type.
     ///
+    /// The self type match ignores regions, because an implementation
+    /// that spells an elided region serves every region of the query.
+    ///
     /// # Performance
     ///
     /// Linear in the number of stored records.
@@ -363,7 +366,7 @@ impl ImplTable {
         arena: &TyArena,
     ) -> Option<(Index<ImplRecord>, &ImplRecord)> {
         self.records.iter().find(|(_, record)| {
-            record.trait_id == Some(trait_id) && ty_eq(record.self_ty, self_ty, arena)
+            record.trait_id == Some(trait_id) && ty_eq_mod_regions(record.self_ty, self_ty, arena)
         })
     }
 
@@ -410,6 +413,44 @@ impl ImplTable {
     ) -> Option<(DefId, ReceiverForm)> {
         for (_, record) in self.records.iter() {
             if record.trait_id.is_none() && inherent_self_matches(record.self_ty, self_ty, arena) {
+                for (_, method) in self.methods.iter_list(record.methods) {
+                    if method.name == name {
+                        return Some((method.def, method.receiver));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Finds a method by name on any implementation whose self type
+    /// names one given algebraic data type.
+    ///
+    /// # How It Works
+    ///
+    /// The associated function syntax of a data type, such as
+    /// `Counter::new`, names no receiver, so the lookup starts from
+    /// the type definition rather than a type. Every record whose
+    /// self type is the algebraic data type is scanned, inherent and
+    /// trait implementations alike; the caller decides whether the
+    /// receiver form of the found method fits the path call.
+    ///
+    /// # Performance
+    ///
+    /// Linear in the number of stored records and methods.
+    #[must_use]
+    pub fn method_of_adt(
+        &self,
+        adt: DefId,
+        arena: &TyArena,
+        name: Symbol,
+    ) -> Option<(DefId, ReceiverForm)> {
+        for (_, record) in self.records.iter() {
+            let names_adt = match arena.get(record.self_ty) {
+                Some(Ty::Adt { adt: self_adt, .. }) => *self_adt == adt,
+                _ => false,
+            };
+            if names_adt {
                 for (_, method) in self.methods.iter_list(record.methods) {
                     if method.name == name {
                         return Some((method.def, method.receiver));
