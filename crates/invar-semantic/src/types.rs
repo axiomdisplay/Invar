@@ -743,14 +743,14 @@ impl TyArena {
                 Ty::Ref {
                     region: ar,
                     mutable: am,
-                    inner: ai,
+                    inner: left_inner,
                 },
                 Ty::Ref {
                     region: br,
                     mutable: bm,
-                    inner: bi,
+                    inner: right_inner,
                 },
-            ) => ar == br && am == bm && ai == bi,
+            ) => ar == br && am == bm && left_inner == right_inner,
             (Ty::Tuple(a), Ty::Tuple(b)) => self.lists_eq(*a, *b),
             (
                 Ty::Adt { adt: a, args: aa }
@@ -859,30 +859,30 @@ pub fn ty_eq(a: TyId, b: TyId, arena: &TyArena) -> bool {
             Ty::Ref {
                 region: ar,
                 mutable: am,
-                inner: ai,
+                inner: left_inner,
             },
             Ty::Ref {
                 region: br,
                 mutable: bm,
-                inner: bi,
+                inner: right_inner,
             },
-        ) => ar == br && am == bm && ty_eq(*ai, *bi, arena),
+        ) => ar == br && am == bm && ty_eq(*left_inner, *right_inner, arena),
         (Ty::Tuple(a), Ty::Tuple(b)) => args_eq(*a, *b, arena),
         (Ty::Adt { adt: aa, args: xa }, Ty::Adt { adt: ba, args: xb }) => {
             aa == ba && args_eq(*xa, *xb, arena)
         }
         (
             Ty::Builtin {
-                id: ai,
+                id: left_id,
                 region: ar,
                 args: xa,
             },
             Ty::Builtin {
-                id: bi,
+                id: right_id,
                 region: br,
                 args: xb,
             },
-        ) => ai == bi && ar == br && args_eq(*xa, *xb, arena),
+        ) => left_id == right_id && ar == br && args_eq(*xa, *xb, arena),
         (
             Ty::Dyn {
                 trait_def: at,
@@ -966,15 +966,15 @@ pub fn ty_eq_mod_regions(a: TyId, b: TyId, arena: &TyArena) -> bool {
                 length: bl,
             },
         ) => al == bl && ty_eq_mod_regions(*ae, *be, arena),
-        (Ty::Ref { mutable: am, inner: ai, .. }, Ty::Ref { mutable: bm, inner: bi, .. }) => {
-            am == bm && ty_eq_mod_regions(*ai, *bi, arena)
+        (Ty::Ref { mutable: am, inner: left_inner, .. }, Ty::Ref { mutable: bm, inner: right_inner, .. }) => {
+            am == bm && ty_eq_mod_regions(*left_inner, *right_inner, arena)
         }
         (Ty::Tuple(a), Ty::Tuple(b)) => args_eq_mod_regions(*a, *b, arena),
         (Ty::Adt { adt: aa, args: xa }, Ty::Adt { adt: ba, args: xb }) => {
             aa == ba && args_eq_mod_regions(*xa, *xb, arena)
         }
-        (Ty::Builtin { id: ai, args: xa, .. }, Ty::Builtin { id: bi, args: xb, .. }) => {
-            ai == bi && args_eq_mod_regions(*xa, *xb, arena)
+        (Ty::Builtin { id: left_id, args: xa, .. }, Ty::Builtin { id: right_id, args: xb, .. }) => {
+            left_id == right_id && args_eq_mod_regions(*xa, *xb, arena)
         }
         (Ty::Dyn { trait_def: at, args: xa }, Ty::Dyn { trait_def: bt, args: xb }) => {
             at == bt && args_eq_mod_regions(*xa, *xb, arena)
