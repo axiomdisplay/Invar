@@ -82,7 +82,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use invarc::args::{Command, Options};
-use invarc::{execute, EXIT_COMPILE, EXIT_TRAP};
+use invarc::{EXIT_COMPILE, EXIT_TRAP, execute};
 
 /// The six trap texts accepted in trap lines.
 const TRAP_TEXTS: [&str; 6] = [
@@ -159,7 +159,9 @@ fn cases_pass() {
 
 /// Returns the cases directory of this crate.
 fn cases_directory() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("cases")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("cases")
 }
 
 /// Returns every active case, sorted by entry file name.
@@ -171,8 +173,12 @@ fn discover_cases(directory: &Path) -> Vec<Case> {
     let entries = std::fs::read_dir(directory)
         .unwrap_or_else(|error| panic!("reading {} failed: {error}", directory.display()));
     for entry in entries {
-        let entry =
-            entry.unwrap_or_else(|error| panic!("reading an entry of {} failed: {error}", directory.display()));
+        let entry = entry.unwrap_or_else(|error| {
+            panic!(
+                "reading an entry of {} failed: {error}",
+                directory.display()
+            )
+        });
         let path = entry.path();
         if path.extension().is_none_or(|extension| extension != "iv") {
             continue;
@@ -203,8 +209,12 @@ fn discover_helpers(directory: &Path) -> Vec<PathBuf> {
     let entries = std::fs::read_dir(directory)
         .unwrap_or_else(|error| panic!("reading {} failed: {error}", directory.display()));
     for entry in entries {
-        let entry =
-            entry.unwrap_or_else(|error| panic!("reading an entry of {} failed: {error}", directory.display()));
+        let entry = entry.unwrap_or_else(|error| {
+            panic!(
+                "reading an entry of {} failed: {error}",
+                directory.display()
+            )
+        });
         let path = entry.path();
         if path.extension().is_none_or(|extension| extension != "iv") {
             continue;
@@ -264,7 +274,11 @@ fn compare_run(
     stdout: &Capture,
     stderr: &Capture,
 ) -> Result<(), String> {
-    let Expectation::Run { stdout: expected_stdout, end } = expectation else {
+    let Expectation::Run {
+        stdout: expected_stdout,
+        end,
+    } = expectation
+    else {
         return Err(format!(
             "the case {} is not a run case",
             case.entry.display()

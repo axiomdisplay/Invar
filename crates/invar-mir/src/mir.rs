@@ -105,7 +105,7 @@ use invar_diagnostics::Span;
 pub use invar_semantic::typecheck::IntrinsicId;
 /// Re-exported so downstream crates need a single import path for the
 /// builtin function identifiers of the semantic stage.
-pub use invar_semantic::typecheck::BuiltinFn;
+pub use invar_semantic::builtins::BuiltinFn;
 /// Re-exported so downstream crates need a single import path for the
 /// floating point type identifiers of the semantic stage.
 pub use invar_semantic::types::FloatTy;
@@ -546,6 +546,7 @@ pub struct LocalDeclMir {
 /// backs the operand lists of aggregates and calls, `bb_targets` backs
 /// the variant switch target lists, and `int_targets` backs the integer
 /// switch target lists.
+#[derive(Debug)]
 pub struct MirBody {
     /// Number of parameters. Parameters occupy locals 1 through `params`.
     pub params: u32,
@@ -627,6 +628,7 @@ impl MirBody {
 /// position lists into the `symbols` and `defs` arenas, and each entry
 /// corresponds to the [`MirBody`] at the same position in `functions`.
 /// The empty lists name no positions.
+#[derive(Debug)]
 pub struct MirModule {
     /// Bodies of the monomorphized functions, indexed by [`MonoFnId`].
     pub functions: Arena<MirBody>,

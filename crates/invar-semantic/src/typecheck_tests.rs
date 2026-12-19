@@ -69,3 +69,355 @@ fn scratch_parse_probe() {
     std::eprintln!("failures: {failures}");
     assert_eq!(failures, 0);
 }
+
+/// Temporary semantic smoke probe of the method call arm through the
+/// real parser, resolver, and checker; deleted once the corpus cases
+/// cover the same ground end to end.
+#[test]
+fn scratch_method_smoke() {
+    let option_src = "\
+module core.option;\n\
+pub enum Option<T> { Some(T), None }\n";
+    let result_src = "\
+module core.result;\n\
+pub enum Result<T, E> {\n\
+    Ok(T),\n\
+    Err(E),\n\
+}\n";
+    let smoke_src = "\
+module smoke;\n\
+use std::collections::Vec;\n\
+use std::string::String;\n\
+use core::option::Option;\n\
+use core::alloc::SystemAllocator;\n\
+struct Vec2 { x: f64, y: f64 }\n\
+impl Vec2 {\n\
+    fn magnitude(&self) -> f64 {\n\
+        (self.x * self.x + self.y * self.y).sqrt()\n\
+    }\n\
+    fn translate(&mut self, dx: f64, dy: f64) {\n\
+        self.x += dx;\n\
+        self.y += dy;\n\
+    }\n\
+    fn into_components(self) -> (f64, f64) {\n\
+        (self.x, self.y)\n\
+    }\n\
+}\n\
+trait Area {\n\
+    fn area(&self) -> i32;\n\
+}\n\
+struct Square { side: i32 }\n\
+impl Area for Square {\n\
+    fn area(&self) -> i32 {\n\
+        self.side * self.side\n\
+    }\n\
+}\n\
+fn use_vec(items: &mut Vec<i32, SystemAllocator>) -> i32 {\n\
+    let pushed = items.try_push(7);\n\
+    let reserved = items.try_reserve(4);\n\
+    let found = items.get(0);\n\
+    let opened = items.get(0).unwrap();\n\
+    let count = items.len();\n\
+    let tour = items.iter();\n\
+    0\n\
+}\n\
+fn use_option() -> i32 {\n\
+    let value = Option::Some(3).unwrap();\n\
+    value\n\
+}\n\
+fn use_string(text: &mut String<SystemAllocator>) -> i32 {\n\
+    let pushed = text.try_push_str(\" more\");\n\
+    let count = text.len();\n\
+    let view = text.as_str();\n\
+    0\n\
+}\n\
+fn print_dynamic(shape: &dyn Area) -> i32 {\n\
+    shape.area()\n\
+}\n\
+fn main() -> i32 {\n\
+    let base: i32 = 7;\n\
+    let sum = base.checked_add(4);\n\
+    let wrapped = base.wrapping_add(1);\n\
+    let saturated = base.saturating_sub(2);\n\
+    let converted = base.checked_to(u64);\n\
+    let literal = 3.checked_add(4);\n\
+    let root = 2.0.sqrt();\n\
+    let point = Vec2 { x: 3.0, y: 4.0 };\n\
+    let m = point.magnitude();\n\
+    let parts = (move point).into_components();\n\
+    let mut mover = Vec2 { x: 1.0, y: 2.0 };\n\
+    mover.translate(1.0, 1.0);\n\
+    let values: [i32; 4] = [1, 2, 3, 4];\n\
+    let tour = values.iter();\n\
+    let square = Square { side: 7 };\n\
+    let surface = square.area();\n\
+    0\n\
+}\n";
+    let sources = [
+        ("library/core/option.iv", option_src),
+        ("library/core/result.iv", result_src),
+        ("smoke.iv", smoke_src),
+    ];
+    let outcome = run_semantic_session(&sources);
+    let rendered = outcome.1;
+    assert!(outcome.0, "the smoke program must type-check clean:\n{rendered}");
+}
+
+/// Temporary negative smoke probe of the method call rules; deleted
+/// with the positive probe above.
+#[test]
+fn scratch_method_smoke_errors() {
+    // The simplified prelude keeps the probe inside the syntax the
+    // frontend of this slice parses; the library generic
+    // implementation blocks arrive with a later frontend slice.
+    let option_src = "module core.option;\npub enum Option<T> { Some(T), None }\n";
+    let result_src = "module core.result;\npub enum Result<T, E> { Ok(T), Err(E) }\n";
+    let smoke_src = "\
+module smoke_bad;\n\
+struct Token { count: i32 }\n\
+impl Token {\n\
+    fn consume(self) -> i32 {\n\
+        self.count\n\
+    }\n\
+    fn poke(&mut self) {\n\
+        self.count += 1;\n\
+    }\n\
+}\n\
+fn main() -> i32 {\n\
+    let base: i32 = 5;\n\
+    let nothing = base.nope_method();\n\
+    let token = Token { count: 1 };\n\
+    let gone = token.consume();\n\
+    let frozen = Token { count: 2 };\n\
+    frozen.poke();\n\
+    0\n\
+}\n";
+    let sources = [
+        ("library/core/option.iv", option_src),
+        ("library/core/result.iv", result_src),
+        ("smoke_bad.iv", smoke_src),
+    ];
+    let outcome = run_semantic_session(&sources);
+    let rendered = outcome.1;
+    assert!(!outcome.0, "the negative program must fail:\n{rendered}");
+    for code in ["IVE414", "IVE415", "IVE416"] {
+        assert!(rendered.contains(code), "{code} must be reported:\n{rendered}");
+    }
+}
+
+/// Temporary control flow smoke probe of the match, loop, while, for,
+/// and transfer arms through the real parser, resolver, and checker;
+/// deleted once the corpus cases cover the same ground end to end.
+#[test]
+fn scratch_control_flow_smoke() {
+    let option_src = "module core.option;\npub enum Option<T> { Some(T), None }\n";
+    let result_src = "module core.result;\npub enum Result<T, E> { Ok(T), Err(E) }\n";
+    let smoke_src = "\
+module control;\n\
+use core::option::Option;\n\
+fn loop_value() -> i32 {\n\
+    let mut count: i32 = 0;\n\
+    let result = loop {\n\
+        count = count + 1;\n\
+        if count == 3 {\n\
+            break count * 7;\n\
+        }\n\
+    };\n\
+    result\n\
+}\n\
+fn while_total() -> i32 {\n\
+    let mut total: i32 = 0;\n\
+    let mut counter: i32 = 0;\n\
+    while counter < 5 {\n\
+        total = total + counter;\n\
+        counter = counter + 1;\n\
+    }\n\
+    total\n\
+}\n\
+fn literal_match(code: i32) -> i32 {\n\
+    match code {\n\
+        0 => 10,\n\
+        1 => 20,\n\
+        _ => 30,\n\
+    }\n\
+}\n\
+fn unit_loop() {\n\
+    let mut steps: i32 = 0;\n\
+    loop {\n\
+        steps += 1;\n\
+        if steps >= 3 {\n\
+            break;\n\
+        }\n\
+    }\n\
+}\n\
+fn early(value: i32) -> i32 {\n\
+    if value < 0 {\n\
+        return 0;\n\
+    }\n\
+    value\n\
+}\n\
+fn lifted() -> Option<i32> {\n\
+    let inner = Option::Some(5);\n\
+    let value = inner?;\n\
+    Option::Some(value + 1)\n\
+}\n\
+fn walk() {\n\
+    let values: [i32; 4] = [1, 2, 3, 4];\n\
+    for value in values.iter() {\n\
+        let keep = value;\n\
+    }\n\
+}\n\
+fn main() -> i32 {\n\
+    0\n\
+}\n";
+    let sources = [
+        ("library/core/option.iv", option_src),
+        ("library/core/result.iv", result_src),
+        ("smoke.iv", smoke_src),
+    ];
+    let outcome = run_semantic_session(&sources);
+    let rendered = outcome.1;
+    assert!(outcome.0, "the control flow program must type-check clean:\n{rendered}");
+}
+
+/// Temporary negative control flow probe of the match and loop rules;
+/// deleted with the positive probe above.
+#[test]
+fn scratch_control_flow_errors() {
+    let option_src = "module core.option;\npub enum Option<T> { Some(T), None }\n";
+    let result_src = "module core.result;\npub enum Result<T, E> { Ok(T), Err(E) }\n";
+    let smoke_src = "\
+module control_bad;\n\
+use core::option::Option;\n\
+use std::string::String;\n\
+use std::alloc::SystemAllocator;\n\
+enum Status { Idle, Running, Finished }\n\
+enum Message { Text(String<'_, SystemAllocator>), Empty }\n\
+fn missing() -> i32 {\n\
+    match Status::Idle {\n\
+        Status::Idle => 0,\n\
+        Status::Running => 1,\n\
+    };\n\
+    0\n\
+}\n\
+fn consumed() -> i32 {\n\
+    let heap = SystemAllocator::new();\n\
+    let message = Message::Text(String::from_str_in(\"payload\", &heap).unwrap());\n\
+    match message {\n\
+        Message::Text(text) => 0,\n\
+        Message::Empty => 1,\n\
+    };\n\
+    0\n\
+}\n\
+fn clashing() -> i32 {\n\
+    let wrong = loop {\n\
+        break 1;\n\
+        break 2.5;\n\
+    };\n\
+    wrong\n\
+}\n\
+fn valued() -> i32 {\n\
+    while true {\n\
+        break 5;\n\
+    }\n\
+    0\n\
+}\n\
+fn stray() -> i32 {\n\
+    break;\n\
+    0\n\
+}\n\
+fn plain() -> Option<i32> {\n\
+    let value = 3;\n\
+    value?\n\
+}\n\
+fn walked() -> i32 {\n\
+    for value in 5 {\n\
+        let keep = value;\n\
+    }\n\
+    0\n\
+}\n\
+fn main() -> i32 {\n\
+    0\n\
+}\n";
+    let sources = [
+        ("library/core/option.iv", option_src),
+        ("library/core/result.iv", result_src),
+        ("smoke_bad.iv", smoke_src),
+    ];
+    let outcome = run_semantic_session(&sources);
+    let rendered = outcome.1;
+    assert!(!outcome.0, "the negative program must fail:\n{rendered}");
+    for code in ["IVE424", "IVE426", "IVE430", "IVE431", "IVE441", "IVE443", "IVE444"] {
+        assert!(rendered.contains(code), "{code} must be reported:\n{rendered}");
+    }
+}
+
+/// Runs one parse, resolve, and check session over the given sources.
+///
+/// Returns whether the session checked clean and the rendered
+/// diagnostics of the run.
+fn run_semantic_session(sources: &[(&str, &str)]) -> (bool, String) {
+    use crate::builtins::BuiltinRegistry;
+    use crate::resolve::{Program, finish_imports, resolve_file};
+    use crate::typecheck::{FileStore, check_program};
+    use invar_diagnostics::{Diagnostics, SourceMap};
+    use invar_frontend::parser::parse_file;
+
+    let mut interner = invar_arena::Interner::new();
+    let mut map = SourceMap::new();
+    let mut diags = Diagnostics::new();
+    let registry = BuiltinRegistry::new().expect("registry builds");
+    let mut program = Program::new().expect("program builds");
+    let mut trees = Vec::new();
+    let mut entry_module = None;
+    for (name, source) in sources {
+        let file = map.register(name, source).expect("register");
+        let ast = match parse_file(file, source, &mut interner, &mut diags) {
+            Ok(ast) => ast,
+            Err(_) => {
+                let mut out = String::new();
+                diags.render(&map, &mut out).expect("render");
+                return (false, out);
+            }
+        };
+        let module = match resolve_file(&interner, &mut program, &registry, file, &ast, &mut diags)
+        {
+            Ok(module) => module,
+            Err(_) => {
+                let mut out = String::new();
+                diags.render(&map, &mut out).expect("render");
+                return (false, out);
+            }
+        };
+        if entry_module.is_none() {
+            entry_module = Some(module);
+        }
+        trees.push((ast, file));
+    }
+    if finish_imports(&interner, &mut program, &registry, &mut diags).is_err() {
+        let mut out = String::new();
+        diags.render(&map, &mut out).expect("render");
+        return (false, out);
+    }
+    let entry = entry_module.unwrap_or_else(|| program.root_module());
+    let files: Vec<(&invar_frontend::ast::AstOutput, invar_diagnostics::FileId)> =
+        trees.iter().map(|(ast, file)| (ast, *file)).collect();
+    let store = FileStore::new(&files, entry);
+    let checked = check_program(&program, &registry, &store, &interner, &mut diags).is_ok();
+    let mut out = String::new();
+    diags.render(&map, &mut out).expect("render");
+    (checked && out.is_empty(), out)
+}
+/// Temporary probe.
+
+#[test]
+fn probe_loop_let() {
+    let option_src = "module core.option;\npub enum Option<T> { Some(T), None }\n";
+    let a = "module p1;\nfn f() -> i32 { let r = loop { break 7; }; r }\nfn main() -> i32 { 0 }\n";
+    let b = "module p2;\nfn f() -> i32 { let mut c: i32 = 0; let r = loop { c = c + 1; if c == 3 { break c * 7; } }; r }\nfn main() -> i32 { 0 }\n";
+    for (name, src) in [("p1", a), ("p2", b)] {
+        let sources = [("library/core/option.iv", option_src), ("probe.iv", src)];
+        let outcome = run_semantic_session(&sources);
+        eprintln!("== {name}: ok={} ==\n{}", outcome.0, outcome.1);
+    }
+}

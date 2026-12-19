@@ -112,6 +112,8 @@ pub enum UnOp {
     Neg,
     /// Logical or bitwise negation.
     Not,
+    /// Dereference of a reference.
+    Deref,
 }
 
 /// A binary operator, ordered from arithmetic through comparison
@@ -653,6 +655,8 @@ pub struct StructItem {
     pub visibility: Visibility,
     /// The struct name.
     pub name: Ident,
+    /// The generic parameters.
+    pub generics: GenericParams,
     /// The attributes.
     pub attrs: List<AttrKind>,
     /// The named fields; empty for a unit struct.
@@ -679,6 +683,8 @@ pub struct EnumItem {
     pub visibility: Visibility,
     /// The enum name.
     pub name: Ident,
+    /// The generic parameters.
+    pub generics: GenericParams,
     /// The attributes.
     pub attrs: List<AttrKind>,
     /// The variants.
@@ -783,6 +789,15 @@ pub struct UseItem {
     pub span: Span,
 }
 
+/// One inline module declaration.
+#[derive(Debug, Clone, Copy)]
+pub struct ModuleItem {
+    /// The module name.
+    pub name: Ident,
+    /// The declarations of the module body, in source order.
+    pub items: List<Item>,
+}
+
 /// Every top level declaration form of Invar 0.1.
 #[derive(Debug, Clone, Copy)]
 pub enum ItemKind {
@@ -800,6 +815,8 @@ pub enum ItemKind {
     Const(ConstItem),
     /// A use declaration.
     Use(UseItem),
+    /// An inline module declaration with its own declarations.
+    Module(ModuleItem),
 }
 
 /// One item node.
@@ -862,11 +879,14 @@ pub struct MatchArm {
 /// | `AttrKind` | [`attrs`](Self::attrs) |
 /// | `Symbol` | [`module_symbols`](Self::module_symbols) |
 ///
-/// Top level items occupy the leading positions of
+/// Top level items occupy one consecutive run of
 /// [`items_arena`](Self::items_arena) and are named by
-/// [`items`](Self::items). Trait and impl methods are stored as
-/// `FnItem` values in [`fn_items`](Self::fn_items) even though they
-/// are not items.
+/// [`items`](Self::items). The bodies of inline module declarations
+/// occupy their own consecutive runs of the same arena and are named
+/// by the module items that hold them. Trait and impl methods are
+/// stored as `FnItem` values in [`fn_items`](Self::fn_items) even
+/// though they are not items.
+#[derive(Debug)]
 pub struct AstOutput {
     /// The module path of the file.
     pub module_path: List<Symbol>,

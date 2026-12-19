@@ -78,7 +78,8 @@
 //!
 //! 1. Lexical analysis, only for the token dump.
 //! 2. Parsing of every file, which performs its own lexing.
-//! 3. Name resolution of every file into one shared program.
+//! 3. Name resolution of every file into one shared program, followed
+//!    by the completion of every import binding.
 //! 4. Entry point lookup, which records `IVE801` when `main` is
 //!    missing.
 //! 5. Type checking of the whole program.
@@ -125,6 +126,7 @@ mod bridge;
 
 pub mod args;
 
+use std::fmt::Write as _;
 use std::io::Write as _;
 
 use invar_arena::{Arena, ArenaError, Bytes, Interner};
@@ -170,7 +172,10 @@ const PRELUDE: &[(&str, &str)] = &[
         "library/core/fmt.iv",
         include_str!("../../../library/core/fmt.iv"),
     ),
-    ("library/std/io.iv", include_str!("../../../library/std/io.iv")),
+    (
+        "library/std/io.iv",
+        include_str!("../../../library/std/io.iv"),
+    ),
     (
         "library/std/collections.iv",
         include_str!("../../../library/std/collections.iv"),
@@ -292,15 +297,20 @@ struct Session {
 
 impl Session {
     /// Creates an empty session.
-    fn new() -> Session {
-        Session {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArenaError`] when the builtin registry or the program
+    /// root allocation of the pipeline fails.
+    fn new() -> Result<Session, ArenaError> {
+        Ok(Session {
             interner: Interner::new(),
             sources: SourceMap::new(),
             diagnostics: Diagnostics::new(),
             files: Arena::new(),
-            stages: bridge::Pipeline::new(),
+            stages: bridge::Pipeline::new()?,
             emitted: Bytes::new(),
-        }
+        })
     }
 
     /// Registers one source file and records it in the file list.
@@ -339,6 +349,11 @@ impl Session {
     }
 
     /// Iterates over the loaded files in load order.
+    ///
+    /// Only the unit tests of the driver consume the complete load
+    /// order; the pipeline walks files by position, because each stage
+    /// call borrows the whole session mutably.
+    #[cfg(test)]
     fn loaded_files(&self) -> impl Iterator<Item = (FileId, bool)> + '_ {
         self.files
             .iter()
@@ -396,7 +411,12 @@ fn invoke(
     program_out: &mut dyn std::io::Write,
     diag_out: &mut dyn std::io::Write,
 ) -> Outcome {
-    let mut session = Session::new();
+    let mut session = match Session::new() {
+        Ok(session) => session,
+        Err(error) => {
+            return Outcome::Internal(format!("building the session failed: {error}"));
+        }
+    };
     for (name, content) in PRELUDE {
         if let Err(error) = session.load_source(name, content, true) {
             return Outcome::Internal(format!("loading the prelude failed: {error}"));
@@ -475,6 +495,12 @@ fn compile(
         }
     }
 
+    // Every file is registered, so the import bindings of all modules
+    // can resolve against the complete module tree.
+    if let Err(error) = bridge::finish_imports(session) {
+        return stage_failed(session, error, diag_out);
+    }
+
     // The entry file must define `main` in its root module. The
     // diagnostic is recorded and the pipeline continues, so a missing
     // entry point does not hide other errors of the same program.
@@ -483,16 +509,20 @@ fn compile(
         Ok(false) => {
             let span = match session.entry_file() {
                 Some(entry) => Span::point(entry, 0),
-                None => return Outcome::Internal(
-                    "no entry file was loaded into the session".to_owned(),
-                ),
+                None => {
+                    return Outcome::Internal(
+                        "no entry file was loaded into the session".to_owned(),
+                    );
+                }
             };
             if let Err(error) = session.diagnostics.error(
                 CODE_MISSING_MAIN,
                 span,
                 format_args!("the root module of the entry file does not define `main`"),
             ) {
-                return Outcome::Internal(format!("recording the entry diagnostic failed: {error}"));
+                return Outcome::Internal(format!(
+                    "recording the entry diagnostic failed: {error}"
+                ));
             }
         }
         Err(error) => return stage_failed(session, error, diag_out),
@@ -525,11 +555,8 @@ fn compile(
     match command {
         Command::Check { .. } => Outcome::Exit(EXIT_SUCCESS),
         Command::Run { .. } => {
-            let limits = bridge::machine_limits(
-                options.step_budget,
-                options.frame_limit,
-                options.max_bytes,
-            );
+            let limits =
+                bridge::machine_limits(options.step_budget, options.frame_limit, options.max_bytes);
             match bridge::run(session, program_out, limits) {
                 Ok(MachineOutcome::Completed(value)) => Outcome::Exit(value),
                 Ok(MachineOutcome::Trapped(reason)) => Outcome::Trap(reason),
@@ -682,7 +709,7 @@ mod tests {
     /// The session registers files and reports the entry file.
     #[test]
     fn session_tracks_entry_file() {
-        let mut session = Session::new();
+        let mut session = Session::new().expect("the session builds");
         let prelude = session
             .load_source("library/core/option.iv", "module core.option;", true)
             .expect("prelude registration succeeds");

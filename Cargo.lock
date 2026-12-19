@@ -9,6 +9,12 @@ version = "0.1.0"
 [[package]]
 name = "invar-backend"
 version = "0.1.0"
+dependencies = [
+ "invar-arena",
+ "invar-diagnostics",
+ "invar-mir",
+ "invar-semantic",
+]
 
 [[package]]
 name = "invar-diagnostics"

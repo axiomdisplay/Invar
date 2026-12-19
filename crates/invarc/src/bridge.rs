@@ -17,6 +17,7 @@
 //! | Lexical analysis and token dump | [`dump_tokens`] |
 //! | Parsing and syntax tree dump | [`parse`] and [`dump_ast`] |
 //! | Name resolution | [`resolve`] |
+//! | Import binding resolution | [`finish_imports`] |
 //! | Entry point lookup | [`lookup_main`] |
 //! | Type checking | [`typecheck`] |
 //! | MIR lowering | [`lower`] |
@@ -48,18 +49,21 @@
 //! stage function through real programs. The upstream crates carry
 //! their own unit tests for stage internals.
 
-use std::fmt::Write as _;
-
-use invar_arena::{Arena, ArenaError, Symbol};
-use invar_diagnostics::{Diagnostics, FileId, Reported};
-use invar_frontend::lexer::{lex, Lexed};
-use invar_frontend::parser::{parse_file, AstOutput};
-use invar_interp::{run as interp_run, Host, InterpError, MachineLimits, RunOutcome};
-use invar_mir::borrowck::{check_module, CopyOracle};
-use invar_mir::lower::{lower_program, MirModule, TypedProgramView};
+use invar_arena::{Arena, ArenaError, Index, Interner, List, Range, Symbol};
+use invar_backend::{BackendView, TyFacts, emit_module};
+use invar_diagnostics::{FileId, Reported, SourceMap, Span};
+use invar_frontend::ast::AstOutput;
+use invar_frontend::lexer::{Lexed, lex};
+use invar_frontend::parser::parse_file;
+use invar_interp::{Host, InterpError, MachineLimits, RunOutcome, run as interp_run};
+use invar_mir::borrowck::{CopyOracle, check_module};
+use invar_mir::lower::{TypedProgramView, lower_program};
+use invar_mir::mir::{DefIdRef, MirModule, TyId};
 use invar_semantic::builtins::BuiltinRegistry;
-use invar_semantic::resolve::{resolve_file, resolve_path, ModuleId, Program, Res};
-use invar_semantic::typecheck::{check_program, TypedProgram};
+use invar_semantic::coherence::TraitId;
+use invar_semantic::resolve::{DefId, DefKind, ModuleId, Program, Res, resolve_file, resolve_path};
+use invar_semantic::typecheck::{ConstValue, FileStore, TypedBody, TypedProgram, check_program};
+use invar_semantic::types::{IntTy, Ty};
 
 use crate::{MachineOutcome, Session, StageError, TrapReason};
 
@@ -74,12 +78,19 @@ pub fn dump_tokens(
     file: FileId,
     out: &mut dyn std::fmt::Write,
 ) -> Result<(), StageError> {
-    let name = file_name(session, file)?;
-    let source = file_source(session, file)?;
+    // The name and the source borrow the source map alone, so the
+    // lexer can lend the interner and the collector exclusively next.
+    let name = file_name(&session.sources, session, file)?;
+    let source = file_source(&session.sources, session, file)?;
     // Integration assumption: `lex` reports a failed lexical analysis
     // through the diagnostics collector and signals it with `Reported`.
-    let tokens: Lexed = lex(file, source, &mut session.interner, &mut session.diagnostics)
-        .map_err(|Reported| StageError::Reported)?;
+    let tokens: Lexed = lex(
+        file,
+        source,
+        &mut session.interner,
+        &mut session.diagnostics,
+    )
+    .map_err(|Reported| StageError::Reported)?;
     writeln!(out, "tokens: {name}").map_err(|_| write_failed())?;
     writeln!(out, "{tokens:?}").map_err(|_| write_failed())?;
     Ok(())
@@ -91,12 +102,19 @@ pub fn dump_tokens(
 /// during compilation. The parse output is retained because resolution
 /// runs over the stored trees after all files are parsed.
 pub fn parse(session: &mut Session, file: FileId) -> Result<(), StageError> {
-    let source = file_source(session, file)?;
+    // The source borrows the source map alone, so the parser can lend
+    // the interner and the collector exclusively next.
+    let source = file_source(&session.sources, session, file)?;
     // Integration assumption: `parse_file` reports a rejected syntax
     // tree through the diagnostics collector and signals it with
     // `Reported`.
-    let ast: AstOutput = parse_file(file, source, &mut session.interner, &mut session.diagnostics)
-        .map_err(|Reported| StageError::Reported)?;
+    let ast: AstOutput = parse_file(
+        file,
+        source,
+        &mut session.interner,
+        &mut session.diagnostics,
+    )
+    .map_err(|Reported| StageError::Reported)?;
     session
         .stages
         .parsed
@@ -118,7 +136,7 @@ pub fn dump_ast(
     file: FileId,
     out: &mut dyn std::fmt::Write,
 ) -> Result<(), StageError> {
-    let name = file_name(session, file)?;
+    let name = file_name(&session.sources, session, file)?;
     let ast = session
         .stages
         .parsed
@@ -145,7 +163,7 @@ pub fn resolve(session: &mut Session, file: FileId) -> Result<(), StageError> {
         .find(|(_, record)| record.file == file)
         .map(|(index, _)| index)
         .ok_or_else(|| {
-            let name = file_name(session, file).unwrap_or("<unknown>");
+            let name = file_name(&session.sources, session, file).unwrap_or("<unknown>");
             missing_tree(name)
         })?;
     // The fields of the pipeline are borrowed separately: the record
@@ -157,19 +175,49 @@ pub fn resolve(session: &mut Session, file: FileId) -> Result<(), StageError> {
         parsed,
         ..
     } = &mut session.stages;
-    // Integration assumption: `resolve_file` returns the module
+    // Integration assumption: `resolve_file` renders the names of its
+    // diagnostics through the session interner and returns the module
     // identifier of the file it resolved.
     let module: ModuleId = {
         let record = parsed.get(position).ok_or_else(|| {
             StageError::Internal("the syntax tree vanished during resolution".to_owned())
         })?;
-        resolve_file(program, registry, file, &record.ast, &mut session.diagnostics)
-            .map_err(|Reported| StageError::Reported)?
+        resolve_file(
+            &session.interner,
+            program,
+            registry,
+            file,
+            &record.ast,
+            &mut session.diagnostics,
+        )
+        .map_err(|Reported| StageError::Reported)?
     };
     if let Some(record) = parsed.get_mut(position) {
         record.module = Some(module);
     }
     Ok(())
+}
+
+/// Resolves the import bindings of every registered module.
+///
+/// The stage runs once after every file was resolved, because an
+/// import may reference any module regardless of registration
+/// order. A rejected import records its diagnostic through the
+/// session collector, so the driver renders every problem at once.
+///
+/// Integration assumption: `finish_imports` completes the pending
+/// bindings of the whole program in one call.
+pub fn finish_imports(session: &mut Session) -> Result<(), StageError> {
+    let Pipeline {
+        registry, program, ..
+    } = &mut session.stages;
+    invar_semantic::resolve::finish_imports(
+        &session.interner,
+        program,
+        registry,
+        &mut session.diagnostics,
+    )
+    .map_err(|Reported| StageError::Reported)
 }
 
 /// Looks up `main` in the root module of the entry file.
@@ -181,7 +229,8 @@ pub fn resolve(session: &mut Session, file: FileId) -> Result<(), StageError> {
 /// pipeline for the execution stage.
 ///
 /// Integration assumption: `resolve_path` resolves a single segment
-/// inside a module and returns the resolution result.
+/// inside a module through the interner that names it; an entry point
+/// is an item definition of function kind.
 pub fn lookup_main(session: &mut Session) -> Result<bool, StageError> {
     let entry = session.entry_file().ok_or_else(|| {
         StageError::Internal("no entry file was loaded into the session".to_owned())
@@ -191,29 +240,65 @@ pub fn lookup_main(session: &mut Session) -> Result<bool, StageError> {
         .interner
         .intern("main")
         .map_err(|error| internal("interning the main symbol", error))?;
-    let resolution: Option<Res> = resolve_path(&session.stages.program, module, &[main]);
-    if matches!(resolution, Some(Res::Function(_))) {
+    let resolution: Res = resolve_path(
+        &session.interner,
+        &session.stages.program,
+        &session.stages.registry,
+        module,
+        std::slice::from_ref(&main),
+        Span::point(entry, 0),
+        &mut session.diagnostics,
+    )
+    .map_err(|Reported| StageError::Reported)?;
+    let found = match resolution {
+        Res::Item(def) => session
+            .stages
+            .program
+            .defs
+            .get(def)
+            .is_some_and(|data| matches!(data.kind, DefKind::Fn { .. })),
+        _ => false,
+    };
+    if found {
         session.stages.entry_main = Some(main);
-        Ok(true)
-    } else {
-        Ok(false)
     }
+    Ok(found)
 }
 
 /// Type checks the whole program.
 ///
 /// Integration assumption: `check_program` receives the builtin
-/// registry and the resolved program, records diagnostics, and returns
+/// registry, the resolved program, the parsed trees through a file
+/// store, the session interner, records diagnostics, and returns
 /// the typed program on success.
 pub fn typecheck(session: &mut Session) -> Result<(), StageError> {
+    let entry = session.entry_file().ok_or_else(|| {
+        StageError::Internal("no entry file was loaded into the session".to_owned())
+    })?;
+    let module = entry_module(session, entry)?;
     let typed = {
         let Pipeline {
             registry,
             program,
+            parsed,
             ..
         } = &session.stages;
-        check_program(registry, program, &mut session.diagnostics)
-            .map_err(|Reported| StageError::Reported)?
+        // The file store lends the parsed trees as one contiguous
+        // run, so a transient buffer bridges the parse arena to the
+        // stage contract; the buffer dies before the stage returns.
+        let files: Vec<(&AstOutput, FileId)> = parsed
+            .iter()
+            .map(|(_, record)| (&record.ast, record.file))
+            .collect();
+        let store = FileStore::new(&files, module);
+        check_program(
+            program,
+            registry,
+            &store,
+            &session.interner,
+            &mut session.diagnostics,
+        )
+        .map_err(|Reported| StageError::Reported)?
     };
     session.stages.typed = Some(typed);
     Ok(())
@@ -222,21 +307,39 @@ pub fn typecheck(session: &mut Session) -> Result<(), StageError> {
 /// Lowers the typed program into the MIR module.
 ///
 /// The typed program is presented to the lowering stage through the
-/// [`TypedProgramView`] implementation in this module.
+/// [`TypedProgramView`] implementation in this module. The stage
+/// takes the typed program out of the session and returns it after
+/// lowering: the contract lends the view exclusively, because applying
+/// a substitution interns into the shared type arena of the typed
+/// program, so the view owns the taken program while lowering runs.
+/// The lowered module names types of that arena, which is why the
+/// program goes back into the session in its mutated form.
 pub fn lower(session: &mut Session) -> Result<(), StageError> {
-    let typed = session
+    // The `usize` type is interned before the view is built, because
+    // the view presents the identifier through a shared reference.
+    let usize_ty = match session.stages.typed.as_mut() {
+        Some(typed) => typed
+            .arena
+            .intern(Ty::Int(IntTy::Usize))
+            .map_err(|error| internal("interning the usize type", error))?,
+        None => return Err(StageError::Internal("type checking has not run".to_owned())),
+    };
+    let mut typed = session
         .stages
         .typed
-        .as_ref()
+        .take()
         .ok_or_else(|| StageError::Internal("type checking has not run".to_owned()))?;
-    let view = TypedView {
-        typed,
-        program: &session.stages.program,
+    let outcome = {
+        let mut view = TypedView {
+            typed: &mut typed,
+            program: &session.stages.program,
+            interner: &session.interner,
+            usize_ty,
+        };
+        lower_program(&mut view, &mut session.diagnostics)
     };
-    // Integration assumption: the lowering entry accepts the view by
-    // shared reference.
-    let module: MirModule = lower_program(&view, &mut session.diagnostics)
-        .map_err(|Reported| StageError::Reported)?;
+    session.stages.typed = Some(typed);
+    let module: MirModule = outcome.map_err(|Reported| StageError::Reported)?;
     session.stages.mir = Some(module);
     Ok(())
 }
@@ -336,12 +439,12 @@ pub fn emit_llvm(session: &mut Session) -> Result<(), StageError> {
     let view = BackendAdapter {
         typed,
         program: &session.stages.program,
+        interner: &session.interner,
     };
     {
         let mut writer = invar_arena::ArenaWriter::new(&mut session.emitted);
-        invar_backend::emit_module(module, &view, &mut writer).map_err(|error| {
-            StageError::Internal(format!("LLVM emission failed: {error}"))
-        })?;
+        emit_module(module, &view, &mut writer)
+            .map_err(|error| StageError::Internal(format!("LLVM emission failed: {error}")))?;
     }
     Ok(())
 }
@@ -391,43 +494,379 @@ pub struct Pipeline {
 impl Pipeline {
     /// Creates an empty pipeline with a fresh builtin registry.
     ///
-    /// Integration assumption: the builtin registry is constructed
-    /// infallibly with `new`.
-    #[must_use]
-    pub fn new() -> Pipeline {
-        Pipeline {
-            registry: BuiltinRegistry::new(),
-            program: Program::new(),
+    /// Integration assumption: the builtin registry and the empty
+    /// program are constructed fallibly; every failure names a
+    /// storage problem of the driver session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArenaError`] when the registry tables or the program
+    /// root allocation fail.
+    pub fn new() -> Result<Pipeline, ArenaError> {
+        Ok(Pipeline {
+            registry: BuiltinRegistry::new()?,
+            program: Program::new()?,
             parsed: Arena::new(),
             typed: None,
             mir: None,
             entry_main: None,
-        }
-    }
-}
-
-impl Default for Pipeline {
-    fn default() -> Self {
-        Pipeline::new()
+        })
     }
 }
 
 /// The view over the typed program used by MIR lowering.
 ///
-/// Integration assumption: the lowering contract presents the typed
-/// program through the `TypedProgramView` trait; the method set
-/// mirrors the published contract of `invar_mir::lower`.
+/// Every query of the lowering contract is forwarded to the stored
+/// typed program, to the resolved program that names the definitions,
+/// and to the session interner that renders names. The `usize` type
+/// identifier is interned once before the view is built, because the
+/// contract presents it through a shared reference. The typed program
+/// is owned mutably, because applying a substitution re-interns into
+/// its shared type arena.
 struct TypedView<'a> {
     /// The typed program being presented.
-    typed: &'a TypedProgram,
+    typed: &'a mut TypedProgram,
     /// The resolved program that names the definitions.
     program: &'a Program,
+    /// The session interner that renders names.
+    interner: &'a Interner,
+    /// The identifier of the `usize` type.
+    usize_ty: TyId,
 }
 
 impl TypedProgramView for TypedView<'_> {
-    // The trait methods are completed during integration, when the
-    // lowering contract publishes its exact method set. Every method
-    // forwards stored data from the typed program.
+    fn body_of_def(&self, def: DefIdRef) -> Option<&TypedBody> {
+        // The bodies and their definitions are parallel arenas, so the
+        // body of a definition is the row whose definition matches.
+        let want = DefId::from_position(def);
+        let found = self
+            .typed
+            .body_defs
+            .iter()
+            .find(|(_, stored)| **stored == want)
+            .map(|(index, _)| index)?;
+        self.typed
+            .bodies
+            .get(Index::from_position(found.position()))
+    }
+
+    fn def_name(&self, def: DefIdRef) -> Option<Symbol> {
+        self.program
+            .defs
+            .get(DefId::from_position(def))
+            .map(|data| data.name)
+    }
+
+    fn entry_def(&self) -> Option<DefIdRef> {
+        self.typed.entry.map(|def| def.position())
+    }
+
+    fn sig_param_count(&self, def: DefIdRef) -> Option<u32> {
+        self.typed
+            .sigs
+            .sig(DefId::from_position(def))
+            .map(|sig| sig.params.len())
+    }
+
+    fn sig_param(&self, def: DefIdRef, index: u32) -> Option<TyId> {
+        self.typed
+            .sigs
+            .iter_params(DefId::from_position(def))
+            .nth(usize::try_from(index).ok()?)
+    }
+
+    fn sig_result(&self, def: DefIdRef) -> Option<TyId> {
+        self.typed
+            .sigs
+            .sig(DefId::from_position(def))
+            .map(|sig| sig.result)
+    }
+
+    fn drop_method_of(&self, ty: TyId) -> Option<DefIdRef> {
+        // The `Drop` trait is identified by name, mirroring the rule of
+        // the checker: the resolver exposes no path query for traits.
+        let trait_name = self.interner.lookup("Drop")?;
+        let method_name = self.interner.lookup("drop")?;
+        let mut position = 0u32;
+        while let Some(data) = self.program.defs.get(DefId::from_position(position)) {
+            if matches!(data.kind, DefKind::Trait { .. }) && data.name == trait_name {
+                if let Some((def, _)) = self.typed.impls.find_trait_method(
+                    TraitId::User(DefId::from_position(position)),
+                    ty,
+                    &self.typed.arena,
+                    method_name,
+                ) {
+                    return Some(def.position());
+                }
+            }
+            position += 1;
+        }
+        None
+    }
+
+    fn constant(&self, position: u32) -> Option<ConstValue> {
+        self.typed
+            .constants
+            .get(Index::from_position(position))
+            .copied()
+    }
+
+    fn literal(&self, range: Range) -> Option<&[u8]> {
+        self.typed.strings.slice(range)
+    }
+
+    fn is_copy(&self, ty: TyId) -> bool {
+        invar_semantic::types::is_copy(ty, &self.typed.arena, &self.typed.copy_table)
+    }
+
+    fn ty_eq(&self, a: TyId, b: TyId) -> bool {
+        invar_semantic::types::ty_eq(a, b, &self.typed.arena)
+    }
+
+    fn usize_ty(&self) -> TyId {
+        self.usize_ty
+    }
+
+    fn ty_kind(&self, ty: TyId) -> Option<&Ty> {
+        self.typed.arena.get(ty)
+    }
+
+    fn ty_arg_count(&self, list: List<TyId>) -> u32 {
+        list.len()
+    }
+
+    fn ty_arg(&self, list: List<TyId>, position: u32) -> Option<TyId> {
+        self.typed
+            .arena
+            .iter_list(list)
+            .nth(usize::try_from(position).ok()?)
+            .map(|(_, ty)| *ty)
+    }
+
+    fn struct_field_count(&self, adt: DefIdRef) -> Option<u32> {
+        self.typed
+            .layouts
+            .struct_fields(DefId::from_position(adt))
+            .and_then(|fields| u32::try_from(fields.count()).ok())
+    }
+
+    fn struct_field_ty(&self, adt: DefIdRef, index: u32) -> Option<TyId> {
+        Some(
+            self.typed
+                .layouts
+                .struct_fields(DefId::from_position(adt))?
+                .nth(usize::try_from(index).ok()?)?
+                .ty,
+        )
+    }
+
+    fn enum_variant_count(&self, adt: DefIdRef) -> Option<u32> {
+        self.typed
+            .layouts
+            .enum_variants(DefId::from_position(adt))
+            .and_then(|variants| u32::try_from(variants.count()).ok())
+    }
+
+    fn variant_field_count(&self, adt: DefIdRef, variant: u32) -> Option<u32> {
+        self.typed
+            .layouts
+            .variant(DefId::from_position(adt), variant)
+            .map(|variant| variant.payload.len())
+    }
+
+    fn variant_field_ty(&self, adt: DefIdRef, variant: u32, field: u32) -> Option<TyId> {
+        let variant = self
+            .typed
+            .layouts
+            .variant(DefId::from_position(adt), variant)?;
+        self.typed
+            .layouts
+            .variant_payloads(variant)
+            .nth(usize::try_from(field).ok()?)
+    }
+
+    fn variant_ordinal(&self, adt: DefIdRef, name: &str) -> Option<u32> {
+        let variants = self
+            .typed
+            .layouts
+            .enum_variants(DefId::from_position(adt))?;
+        for (ordinal, variant) in variants.enumerate() {
+            if Program::name(self.interner, variant.name) == name {
+                return u32::try_from(ordinal).ok();
+            }
+        }
+        None
+    }
+
+    fn is_option_adt(&self, ty: TyId) -> bool {
+        invar_semantic::typecheck::is_option_adt(ty, &self.typed.arena, self.program, self.interner)
+    }
+
+    fn is_result_adt(&self, ty: TyId) -> bool {
+        invar_semantic::typecheck::is_result_adt(ty, &self.typed.arena, self.program, self.interner)
+    }
+
+    fn mono_count(&self) -> u32 {
+        self.typed.mono_queue.len()
+    }
+
+    fn mono_entry(&self, position: u32) -> Option<(DefIdRef, &[TyId])> {
+        self.typed
+            .mono_queue
+            .iter()
+            .nth(usize::try_from(position).ok()?)
+            .map(|(def, args)| (def.position(), args))
+    }
+
+    fn subst_ty(&mut self, ty: TyId, args: &[TyId]) -> Option<TyId> {
+        substitute_type(self.typed, ty, args)
+    }
+}
+
+/// Maximum number of type arguments of one substitution.
+///
+/// The bound mirrors the type parameter bound of the checker, so a
+/// longer substitution list can never match a checked signature.
+const MAX_SUBST_ARGS: usize = 16;
+
+/// Applies a substitution to one type identifier of the typed program.
+///
+/// Every type parameter of the type is replaced by its argument; a
+/// parameter without an argument answers `None`. The substituted form
+/// of a composite type is interned into the shared type arena, which is
+/// why the caller lends the typed program exclusively. A type with no
+/// parameterized children answers with itself.
+fn substitute_type(typed: &mut TypedProgram, ty: TyId, args: &[TyId]) -> Option<TyId> {
+    let Some(node) = typed.arena.get(ty).cloned() else {
+        return Some(ty);
+    };
+    match node {
+        Ty::Param(index) => args.get(usize::try_from(index).ok()?).copied(),
+        Ty::Ref {
+            region,
+            mutable,
+            inner,
+        } => {
+            let replaced = substitute_type(typed, inner, args)?;
+            if replaced == inner {
+                return Some(ty);
+            }
+            typed
+                .arena
+                .intern(Ty::Ref {
+                    region,
+                    mutable,
+                    inner: replaced,
+                })
+                .ok()
+        }
+        Ty::Slice(element) => {
+            let replaced = substitute_type(typed, element, args)?;
+            if replaced == element {
+                return Some(ty);
+            }
+            typed.arena.intern(Ty::Slice(replaced)).ok()
+        }
+        Ty::Array { element, length } => {
+            let replaced = substitute_type(typed, element, args)?;
+            if replaced == element {
+                return Some(ty);
+            }
+            typed
+                .arena
+                .intern(Ty::Array {
+                    element: replaced,
+                    length,
+                })
+                .ok()
+        }
+        Ty::Tuple(elements) => {
+            let rebuilt = substitute_list(typed, elements, args)?;
+            if rebuilt == elements {
+                return Some(ty);
+            }
+            typed.arena.intern(Ty::Tuple(rebuilt)).ok()
+        }
+        Ty::Adt { adt, args: list } => {
+            let rebuilt = substitute_list(typed, list, args)?;
+            if rebuilt == list {
+                return Some(ty);
+            }
+            typed.arena.intern(Ty::Adt { adt, args: rebuilt }).ok()
+        }
+        Ty::Builtin {
+            id,
+            region,
+            args: list,
+        } => {
+            let rebuilt = substitute_list(typed, list, args)?;
+            if rebuilt == list {
+                return Some(ty);
+            }
+            typed
+                .arena
+                .intern(Ty::Builtin {
+                    id,
+                    region,
+                    args: rebuilt,
+                })
+                .ok()
+        }
+        Ty::Dyn {
+            trait_def,
+            args: list,
+        } => {
+            let rebuilt = substitute_list(typed, list, args)?;
+            if rebuilt == list {
+                return Some(ty);
+            }
+            typed
+                .arena
+                .intern(Ty::Dyn {
+                    trait_def,
+                    args: rebuilt,
+                })
+                .ok()
+        }
+        _ => Some(ty),
+    }
+}
+
+/// Applies a substitution to every element of one type argument list.
+///
+/// An unchanged list answers with itself, so the caller keeps the
+/// original identifier; a rebuilt list is pushed into the shared type
+/// arena of the typed program. A list that exceeds the substitution
+/// bound answers `None`, because a truncated rebuild would corrupt
+/// the type.
+fn substitute_list(
+    typed: &mut TypedProgram,
+    list: List<TyId>,
+    args: &[TyId],
+) -> Option<List<TyId>> {
+    let len = usize::try_from(list.len()).ok()?;
+    if len > MAX_SUBST_ARGS {
+        return None;
+    }
+    // The elements are copied out of the list first, because the
+    // substitution interns into the same arena that holds the list.
+    let mut children = [TyId::from_position(0); MAX_SUBST_ARGS];
+    let mut count = 0usize;
+    for (_, child) in typed.arena.iter_list(list) {
+        children[count] = *child;
+        count += 1;
+    }
+    let mut changed = false;
+    for child in &mut children[..count] {
+        let current = *child;
+        let replaced = substitute_type(typed, current, args)?;
+        changed = changed || replaced != current;
+        *child = replaced;
+    }
+    if !changed {
+        return Some(list);
+    }
+    typed.arena.push_list(&children[..count]).ok()
 }
 
 /// The copy classification used by the borrow checker.
@@ -440,8 +879,11 @@ struct DriverCopyOracle<'a> {
 }
 
 impl CopyOracle for DriverCopyOracle<'_> {
-    // The trait methods are completed during integration, when the
-    // borrow checking contract publishes its exact method set.
+    fn is_copy(&self, ty: TyId) -> bool {
+        // The classifier of the semantic stage answers from the type
+        // arena and the copy table of the typed program.
+        invar_semantic::types::is_copy(ty, &self.typed.arena, &self.typed.copy_table)
+    }
 }
 
 /// The host that writes program output to the driver output stream.
@@ -454,33 +896,157 @@ struct OutputHost<'a> {
 }
 
 impl Host for OutputHost<'_> {
-    // The trait methods are completed during integration, when the
-    // interpreter contract publishes its exact method set.
+    fn println(&mut self, text: &str) {
+        // The machine renders each printed line without its newline,
+        // so the host appends it, mirroring the `invarrt_println`
+        // contract of the native shim. A rejected write ends the line,
+        // because the host has no failure channel of its own.
+        let _ = self
+            .out
+            .write_all(text.as_bytes())
+            .and_then(|()| self.out.write_all(b"\n"));
+    }
 }
 
 /// The view over the typed program used by the LLVM backend.
 ///
-/// Integration assumption: the backend contract presents the typed
-/// program through the `BackendView` trait; the method set mirrors the
-/// published contract of `invar_backend`.
+/// Every query of the backend contract is forwarded to the stored
+/// typed program, to the resolved program that names the definitions,
+/// and to the session interner that renders names.
 struct BackendAdapter<'a> {
     /// The typed program being presented.
     typed: &'a TypedProgram,
     /// The resolved program that names the definitions.
     program: &'a Program,
+    /// The session interner that renders names.
+    interner: &'a Interner,
 }
 
-impl invar_backend::BackendView for BackendAdapter<'_> {
-    // The trait methods are completed during integration, when the
-    // backend contract publishes its exact method set.
+impl BackendView for BackendAdapter<'_> {
+    fn ty_facts(&self, ty: TyId) -> Option<TyFacts> {
+        // Type parameters and inference holes never survive checking,
+        // and the error type has no emission; all three answer `None`.
+        Some(match self.typed.arena.get(ty)? {
+            Ty::Bool => TyFacts::Bool,
+            Ty::Char => TyFacts::Char,
+            Ty::Byte => TyFacts::Byte,
+            Ty::Unit => TyFacts::Unit,
+            Ty::Never => TyFacts::Never,
+            Ty::Str => TyFacts::Str,
+            Ty::Int(kind) => TyFacts::Int(*kind),
+            Ty::Float(kind) => TyFacts::Float(*kind),
+            Ty::Ref { mutable, inner, .. } => TyFacts::Ref {
+                mutable: *mutable,
+                inner: *inner,
+            },
+            Ty::Slice(element) => TyFacts::Slice { element: *element },
+            Ty::Array { element, length } => TyFacts::Array {
+                element: *element,
+                length: *length,
+            },
+            Ty::Tuple(elements) => TyFacts::Tuple {
+                elements: elements.len(),
+            },
+            Ty::Adt { adt, .. } => TyFacts::Adt {
+                def: adt.position(),
+            },
+            Ty::Builtin { id, args, .. } => TyFacts::Builtin {
+                id: *id,
+                args: args.len(),
+            },
+            Ty::Dyn { .. } => TyFacts::DynPair,
+            Ty::Fn { def } => TyFacts::FnItem {
+                def: def.position(),
+            },
+            Ty::Param(_) | Ty::Infer(_) | Ty::Error => return None,
+        })
+    }
+
+    fn ty_arg(&self, ty: TyId, index: u32) -> Option<TyId> {
+        // Tuple elements and builtin type arguments are the type
+        // argument lists the backend walks.
+        match self.typed.arena.get(ty)? {
+            Ty::Tuple(elements) => self
+                .typed
+                .arena
+                .iter_list(*elements)
+                .nth(usize::try_from(index).ok()?)
+                .map(|(_, ty)| *ty),
+            Ty::Builtin { args, .. } => self
+                .typed
+                .arena
+                .iter_list(*args)
+                .nth(usize::try_from(index).ok()?)
+                .map(|(_, ty)| *ty),
+            _ => None,
+        }
+    }
+
+    fn adt_field_count(&self, def: DefIdRef) -> Option<u32> {
+        self.typed
+            .layouts
+            .struct_fields(DefId::from_position(def))
+            .and_then(|fields| u32::try_from(fields.count()).ok())
+    }
+
+    fn adt_field(&self, def: DefIdRef, index: u32) -> Option<(Symbol, TyId)> {
+        let field = self
+            .typed
+            .layouts
+            .struct_fields(DefId::from_position(def))?
+            .nth(usize::try_from(index).ok()?)?;
+        Some((field.name, field.ty))
+    }
+
+    fn adt_variant_count(&self, def: DefIdRef) -> Option<u32> {
+        self.typed
+            .layouts
+            .enum_variants(DefId::from_position(def))
+            .and_then(|variants| u32::try_from(variants.count()).ok())
+    }
+
+    fn adt_variant_payload_len(&self, def: DefIdRef, variant: u32) -> Option<u32> {
+        self.typed
+            .layouts
+            .variant(DefId::from_position(def), variant)
+            .map(|variant| variant.payload.len())
+    }
+
+    fn adt_variant_payload(&self, def: DefIdRef, variant: u32, index: u32) -> Option<TyId> {
+        let variant = self
+            .typed
+            .layouts
+            .variant(DefId::from_position(def), variant)?;
+        self.typed
+            .layouts
+            .variant_payloads(variant)
+            .nth(usize::try_from(index).ok()?)
+    }
+
+    fn def_name(&self, def: DefIdRef) -> &str {
+        self.program
+            .defs
+            .get(DefId::from_position(def))
+            .map(|data| Program::name(self.interner, data.name))
+            .unwrap_or("<unknown>")
+    }
+
+    fn symbol(&self, symbol: Symbol) -> &str {
+        self.interner.resolve(symbol).unwrap_or("<unknown>")
+    }
 }
 
 /// Returns the file content of a registered file.
-fn file_source<'session>(
-    session: &'session Session,
+///
+/// The content borrows the source map alone, so the caller keeps the
+/// interner and the diagnostics collector lendable while the content
+/// is alive.
+fn file_source<'map>(
+    sources: &'map SourceMap,
+    session: &Session,
     file: FileId,
-) -> Result<&'session str, StageError> {
-    session.sources.content(file).ok_or_else(|| {
+) -> Result<&'map str, StageError> {
+    sources.content(file).ok_or_else(|| {
         StageError::Internal(format!(
             "file {} was not registered in the source map",
             file_display(session, file)
@@ -489,12 +1055,14 @@ fn file_source<'session>(
 }
 
 /// Returns the registered name of a file.
-fn file_name<'session>(
-    session: &'session Session,
+///
+/// The name borrows the source map alone; see [`file_source`].
+fn file_name<'map>(
+    sources: &'map SourceMap,
+    session: &Session,
     file: FileId,
-) -> Result<&'session str, StageError> {
-    session
-        .sources
+) -> Result<&'map str, StageError> {
+    sources
         .name(file)
         .ok_or_else(|| unregistered_file(session, file))
 }
@@ -561,16 +1129,25 @@ fn run_value(outcome: RunOutcome) -> i32 {
 /// remaining failure become internal failures with a message that
 /// names the cause.
 fn machine_failure(error: InterpError) -> StageError {
-    StageError::Internal(format!("the abstract machine failed: {error:?}"))
+    StageError::Internal(format!("the abstract machine failed: {error}"))
 }
 
 /// Classifies an interpreter failure as a program trap.
 ///
-/// Integration assumption: the interpreter error type carries a trap
-/// variant with one of the six documented trap reasons.
+/// The six trap variants of the interpreter carry the fixed harness
+/// texts; the three limit variants and the internal defect are not
+/// traps, so they stay stage failures of the driver.
 fn trap_reason(error: &InterpError) -> Option<TrapReason> {
-    // The mapping is completed during integration, when the
-    // interpreter contract publishes its trap representation.
-    let _ = error;
-    None
+    match error {
+        InterpError::IntegerOverflow => Some(TrapReason::IntegerOverflow),
+        InterpError::DivisionByZero => Some(TrapReason::DivisionByZero),
+        InterpError::IndexOutOfBounds => Some(TrapReason::IndexOutOfBounds),
+        InterpError::UnwrapOnNone => Some(TrapReason::UnwrapOnNone),
+        InterpError::UnwrapOnErr => Some(TrapReason::UnwrapOnErr),
+        InterpError::ExpectFailed => Some(TrapReason::ExpectFailed),
+        InterpError::StepBudgetExhausted
+        | InterpError::FrameLimitExceeded
+        | InterpError::ByteLimitExceeded
+        | InterpError::Internal(_) => None,
+    }
 }

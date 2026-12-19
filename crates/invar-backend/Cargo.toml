@@ -3,10 +3,16 @@ name = "invar-backend"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Compiler stage crate of the Invar compiler"
+description = "LLVM IR text backend of the Invar compiler"
 repository.workspace = true
 
 [dependencies]
+invar-arena = { path = "../invar-arena" }
+invar-mir = { path = "../invar-mir" }
+invar-semantic = { path = "../invar-semantic" }
+
+[dev-dependencies]
+invar-diagnostics = { path = "../invar-diagnostics" }
 
 [lints]
 workspace = true

@@ -5,8 +5,8 @@
 //! This module converts one source file into the token stream consumed by
 //! the parser. It recognizes whitespace, comments, identifiers, keywords,
 //! numeric literals, string and byte string literals, character and byte
-//! literals, and punctuation, and it records lexical problems as
-//! diagnostics with codes in the 100 through 199 range.
+//! literals, lifetime spellings, and punctuation, and it records lexical
+//! problems as diagnostics with codes in the 100 through 199 range.
 //!
 //! # Responsibilities
 //!
@@ -21,12 +21,14 @@
 //!
 //! The scanner is a single pass over the source bytes. The main loop
 //! dispatches on the next byte and delegates to focused scanning
-//! functions for identifiers, numbers, strings, and character literals.
-//! Non ASCII characters are decoded on demand, so identifiers may contain
-//! Unicode alphabetic characters. Lookahead never exceeds two bytes,
-//! which is enough to separate every two character operator from its one
-//! character prefix. Block comments nest: the scanner tracks a depth
-//! counter and consumes until the counter returns to zero.
+//! functions for identifiers, numbers, strings, lifetimes, and character
+//! literals. Non ASCII characters are decoded on demand, so identifiers
+//! may contain Unicode alphabetic characters. Lookahead never exceeds two
+//! bytes, which is enough to separate every two character operator from
+//! its one character prefix; the lifetime scanner alone walks an
+//! identifier run to tell `'a` from a character literal. Block comments
+//! nest: the scanner tracks a depth counter and consumes until the
+//! counter returns to zero.
 //!
 //! Integer magnitudes are accumulated with checked arithmetic. Float
 //! values are parsed from the literal text with the standard library
@@ -202,6 +204,8 @@ pub enum Punct {
     Dot,
     /// The `->` return type arrow.
     Arrow,
+    /// The `=>` match arm arrow.
+    FatArrow,
     /// The `?` propagation operator.
     Question,
     /// The `#` attribute introducer.
@@ -318,6 +322,7 @@ pub struct Token {
 }
 
 /// Output of lexing one source file.
+#[derive(Debug)]
 pub struct Lexed {
     /// The token stream, terminated by one end of file token.
     pub tokens: Arena<Token>,
@@ -715,7 +720,20 @@ impl<'a> Lexer<'a> {
                 },
                 b'*' => self.scan_punct_pair(start, b'=', Punct::StarEq, Punct::Star)?,
                 b'%' => self.scan_punct_pair(start, b'=', Punct::PercentEq, Punct::Percent)?,
-                b'=' => self.scan_punct_pair(start, b'=', Punct::EqEq, Punct::Eq)?,
+                b'=' => match self.peek_at(1) {
+                    Some(b'=') => {
+                        self.pos += 2;
+                        self.push(TokenKind::Punct(Punct::EqEq), start)?;
+                    }
+                    Some(b'>') => {
+                        self.pos += 2;
+                        self.push(TokenKind::Punct(Punct::FatArrow), start)?;
+                    }
+                    _ => {
+                        self.pos += 1;
+                        self.push(TokenKind::Punct(Punct::Eq), start)?;
+                    }
+                },
                 b'!' => self.scan_punct_pair(start, b'=', Punct::NotEq, Punct::Not)?,
                 b'<' => self.scan_punct_pair(start, b'=', Punct::LtEq, Punct::Lt)?,
                 b'>' => self.scan_punct_pair(start, b'=', Punct::GtEq, Punct::Gt)?,
@@ -779,7 +797,7 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 b'"' => self.scan_string(start, false)?,
-                b'\'' => self.scan_char_or_byte(start, false)?,
+                b'\'' => self.scan_lifetime_or_char(start)?,
                 b'0'..=b'9' => self.scan_number(start)?,
                 b'b' => {
                     // `b` introduces byte literals only before a quote;
@@ -940,6 +958,26 @@ impl<'a> Lexer<'a> {
         self.peek() == Some(b'.') && matches!(self.peek_at(1), Some(b'0'..=b'9' | b'_'))
     }
 
+    /// Returns `true` when the scanner is at a dot that begins a field
+    /// or method access on a preceding numeric literal: the dot is
+    /// followed by a character that can start an identifier.
+    ///
+    /// The caller already excluded the fraction case, so the byte after
+    /// the dot is neither an ASCII digit nor an underscore; an ASCII
+    /// letter or a non ASCII alphabetic character therefore names an
+    /// access such as `3.show()`.
+    fn at_access_dot(&self) -> bool {
+        match self.peek_at(1) {
+            Some(byte) if byte.is_ascii_alphabetic() => true,
+            Some(byte) if byte >= 0x80 => self
+                .source
+                .get(self.pos + 1..)
+                .and_then(|rest| rest.chars().next())
+                .is_some_and(char::is_alphabetic),
+            _ => false,
+        }
+    }
+
     /// Returns `true` when the scanner is at a float exponent: an `e` or
     /// `E` followed by a digit, or by a sign and then a digit.
     fn at_exponent(&self) -> bool {
@@ -1027,10 +1065,11 @@ impl<'a> Lexer<'a> {
     /// `0b101010` select radix sixteen, eight, and two. Decimal literals
     /// become floats when a fraction follows (a dot followed by a digit
     /// or underscore) or when an exponent follows (an `e` or `E` with a
-    /// digit, or with a sign and then a digit). A dot after digits that
-    /// is not followed by a digit is reported as a trailing dot and then
-    /// lexed again as a dot token, which keeps method access on integer
-    /// literals parseable at the cost of one diagnostic.
+    /// digit, or with a sign and then a digit). A dot after digits
+    /// followed by an identifier start ends the literal: the dot begins
+    /// a field or method access such as `3.show()`, and the main loop
+    /// lexes it as a dot token. Any other dot without digits is
+    /// reported as a trailing dot and then lexed again as a dot token.
     ///
     /// # Errors
     ///
@@ -1107,10 +1146,17 @@ impl<'a> Lexer<'a> {
                 }
                 is_float = true;
             } else {
-                // A dot not followed by a digit cannot start a fraction.
-                // Report the trailing dot and let the main loop lex the
-                // dot itself, which keeps member access on integer
-                // literals parseable at the cost of one diagnostic.
+                // The dot cannot begin a fraction. When the character
+                // after it can start an identifier the dot begins a
+                // field or method access on the integer, such as
+                // `3.show()`: the literal ends before the dot and the
+                // main loop produces the dot token. Otherwise the dot
+                // is a trailing dot; the diagnostic is recorded and the
+                // main loop lexes the dot itself, which keeps the
+                // stream parseable after the report.
+                if self.at_access_dot() {
+                    return self.push_span(TokenKind::IntLit(value), start, self.pos);
+                }
                 self.error(
                     CODE_TRAILING_DOT,
                     start,
@@ -1418,6 +1464,68 @@ impl<'a> Lexer<'a> {
             for &byte in utf8.as_bytes() {
                 self.buffer_push(byte, fill, truncated);
             }
+        }
+    }
+
+    /// Scans one lifetime or one character literal.
+    ///
+    /// The position is at the opening apostrophe. An apostrophe followed
+    /// by a character that can begin an identifier names a lifetime when
+    /// the identifier run is not closed by a second apostrophe: the run
+    /// is interned with its leading apostrophe and emitted as one
+    /// identifier token, which the parser recognizes in every lifetime
+    /// position. The quote, one character, quote form stays a character
+    /// literal, so `'a'` is a character while `'a` and `'_` are
+    /// lifetimes; an identifier run of more than one character closed by
+    /// an apostrophe falls back to the character literal scan, which
+    /// reports the multi character literal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArenaError`] when interning or token storage fails.
+    fn scan_lifetime_or_char(&mut self, start: usize) -> Result<(), ArenaError> {
+        if self.at_lifetime_start() {
+            let mut probe = self.pos + 1;
+            loop {
+                match self.bytes.get(probe).copied() {
+                    Some(byte) if byte.is_ascii_alphanumeric() || byte == b'_' => {
+                        probe += 1;
+                    }
+                    Some(byte) if byte >= 0x80 => match self
+                        .source
+                        .get(probe..)
+                        .and_then(|rest| rest.chars().next())
+                    {
+                        Some(c) if c.is_alphanumeric() => probe += c.len_utf8(),
+                        _ => break,
+                    },
+                    _ => break,
+                }
+            }
+            if self.bytes.get(probe).copied() != Some(b'\'') {
+                // The run is a lifetime name: intern the apostrophe with
+                // the name so the symbol of the token carries the
+                // lifetime spelling.
+                self.pos = probe;
+                let text = self.text(start, self.pos);
+                let sym = self.interner.intern(text)?;
+                return self.push(TokenKind::Ident(sym), start);
+            }
+        }
+        self.scan_char_or_byte(start, false)
+    }
+
+    /// Whether the scanner is at an apostrophe that begins a lifetime:
+    /// the byte after the apostrophe can begin an identifier.
+    fn at_lifetime_start(&self) -> bool {
+        match self.peek_at(1) {
+            Some(b'_') | Some(b'a'..=b'z') | Some(b'A'..=b'Z') => true,
+            Some(byte) if byte >= 0x80 => self
+                .source
+                .get(self.pos + 1..)
+                .and_then(|rest| rest.chars().next())
+                .is_some_and(char::is_alphabetic),
+            _ => false,
         }
     }
 
@@ -1730,7 +1838,7 @@ mod tests {
     /// Every punctuation token is produced from its source form.
     #[test]
     fn every_punct_token() {
-        let source = "+ - * / % == != < > <= >= && || ! & | ^ = += -= *= /= %= \
+        let source = "+ - * / % == != < > <= >= && || ! & | ^ = => += -= *= /= %= \
                       ( ) { } [ ] ; : :: , . -> ? #";
         let scan = run_scan(source);
         let expected = vec![
@@ -1752,6 +1860,7 @@ mod tests {
             TokenKind::Punct(Punct::Pipe),
             TokenKind::Punct(Punct::Caret),
             TokenKind::Punct(Punct::Eq),
+            TokenKind::Punct(Punct::FatArrow),
             TokenKind::Punct(Punct::PlusEq),
             TokenKind::Punct(Punct::MinusEq),
             TokenKind::Punct(Punct::StarEq),
@@ -1811,20 +1920,22 @@ mod tests {
         );
     }
 
-    /// Equality and assignment are separated by lookahead.
+    /// Equality, assignment, and the match arrow are separated by
+    /// lookahead.
     #[test]
-    fn eq_eq_vs_eq() {
-        let scan = run_scan("== = != !");
+    fn eq_eq_vs_eq_vs_fat_arrow() {
+        let scan = run_scan("== = => >");
         assert_eq!(
             scan.kinds,
             vec![
                 TokenKind::Punct(Punct::EqEq),
                 TokenKind::Punct(Punct::Eq),
-                TokenKind::Punct(Punct::NotEq),
-                TokenKind::Punct(Punct::Not),
+                TokenKind::Punct(Punct::FatArrow),
+                TokenKind::Punct(Punct::Gt),
                 TokenKind::Eof,
             ]
         );
+        assert_eq!(scan.rendered, "");
     }
 
     /// The doubled and single forms of the logical operators lex apart.
@@ -2116,10 +2227,10 @@ mod tests {
         assert!(scan.rendered.contains("IVE111"));
     }
 
-    /// Member access on an integer literal reports the trailing dot once
-    /// and still produces the access tokens.
+    /// Member access on an integer literal ends the number cleanly:
+    /// the dot lexes as its own token and no diagnostic is recorded.
     #[test]
-    fn integer_member_access_reports_111() {
+    fn integer_member_access_is_clean() {
         let scan = run_scan("42.foo()");
         assert_eq!(
             scan.kinds,
@@ -2132,16 +2243,34 @@ mod tests {
                 TokenKind::Eof,
             ]
         );
-        assert!(scan.rendered.contains("IVE111"));
+        assert_eq!(scan.rendered, "");
+        // A non ASCII method name begins an access as well.
+        let unicode = run_scan("3.é()");
+        assert_eq!(unicode.kinds[0], TokenKind::IntLit(3));
+        assert_eq!(unicode.kinds[1], TokenKind::Punct(Punct::Dot));
+        assert!(matches!(unicode.kinds[2], TokenKind::Ident(_)));
+        assert_eq!(unicode.rendered, "");
     }
 
-    /// Member access on a float literal needs no recovery.
+    /// Member access on a float literal needs no recovery, including a
+    /// chain on a fraction such as `0.5.method()`.
     #[test]
     fn float_member_access_is_clean() {
         let scan = run_scan("1.5.foo()");
         assert!(matches!(scan.kinds[0], TokenKind::FloatLit { .. }));
         assert_eq!(scan.kinds[1], TokenKind::Punct(Punct::Dot));
         assert!(!scan.rendered.contains("IVE111"));
+        let chain = run_scan("0.5.method()");
+        let expected: f64 = "0.5".parse().expect("parses");
+        assert_eq!(
+            chain.kinds[0],
+            TokenKind::FloatLit {
+                bits: expected.to_bits()
+            }
+        );
+        assert_eq!(chain.kinds[1], TokenKind::Punct(Punct::Dot));
+        assert!(matches!(chain.kinds[2], TokenKind::Ident(_)));
+        assert_eq!(chain.rendered, "");
     }
 
     /// A radix literal is never a float: the dot lexes separately.
@@ -2368,9 +2497,64 @@ mod tests {
     /// An unterminated character literal is reported with code 102.
     #[test]
     fn unterminated_char_reports_102() {
-        let scan = run_scan("'a");
-        assert_eq!(scan.kinds[0], TokenKind::CharLit('a'));
+        let scan = run_scan("'1");
+        assert_eq!(scan.kinds[0], TokenKind::CharLit('1'));
         assert!(scan.rendered.contains("IVE102"));
+    }
+
+    /// A lifetime spelling is one identifier token whose interned name
+    /// includes the leading apostrophe.
+    #[test]
+    fn lifetimes_lex_as_identifiers() {
+        let scan = run_scan("'a '_ 'static 'lif3");
+        assert_eq!(scan.rendered, "");
+        assert_eq!(scan.kinds.len(), 5);
+        for (token, name) in scan.kinds.iter().zip(["'a", "'_", "'static", "'lif3"]) {
+            match token {
+                TokenKind::Ident(sym) => {
+                    assert_eq!(
+                        scan.interner.resolve(*sym),
+                        Some(name),
+                        "the lifetime {name} must intern with its apostrophe"
+                    );
+                }
+                _ => panic!("the lifetime {name} must lex as an identifier"),
+            }
+        }
+    }
+
+    /// A quote, one character, quote spelling stays a character literal,
+    /// including a letter that could begin a lifetime name.
+    #[test]
+    fn quoted_letter_stays_a_char_literal() {
+        let scan = run_scan("'a' '_' 'é'");
+        assert_eq!(scan.rendered, "");
+        assert_eq!(
+            scan.kinds,
+            vec![
+                TokenKind::CharLit('a'),
+                TokenKind::CharLit('_'),
+                TokenKind::CharLit('é'),
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    /// Lifetimes inside a type position separate cleanly from the
+    /// following tokens.
+    #[test]
+    fn lifetimes_separate_from_types() {
+        let scan = run_scan("&'a i32");
+        assert_eq!(scan.rendered, "");
+        assert!(matches!(scan.kinds[0], TokenKind::Punct(Punct::Amp)));
+        match scan.kinds[1] {
+            TokenKind::Ident(sym) => assert_eq!(scan.interner.resolve(sym), Some("'a")),
+            _ => panic!("`'a` must lex as an identifier"),
+        }
+        match scan.kinds[2] {
+            TokenKind::Ident(sym) => assert_eq!(scan.interner.resolve(sym), Some("i32")),
+            _ => panic!("`i32` must lex as an identifier"),
+        }
     }
 
     /// An unknown character is reported with code 103 and skipped.

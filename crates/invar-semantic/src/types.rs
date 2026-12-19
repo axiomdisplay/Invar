@@ -1140,6 +1140,16 @@ impl AdtLayoutTable {
     pub fn variant(&self, adt: DefId, index: u32) -> Option<&AdtVariantLayout> {
         self.enum_variants(adt)?.nth(usize::try_from(index).ok()?)
     }
+
+    /// Iterates the payload types of one variant, in positional order.
+    ///
+    /// The payload list of a variant is backed by the payload arena of
+    /// this table, never by the type arena of the session, so callers
+    /// must read the list through this accessor.
+    #[must_use]
+    pub fn variant_payloads(&self, variant: &AdtVariantLayout) -> impl Iterator<Item = TyId> + '_ {
+        self.payloads.iter_list(variant.payload).map(|(_, ty)| *ty)
+    }
 }
 
 impl Default for AdtLayoutTable {
@@ -1474,6 +1484,9 @@ pub const fn builtin_type_name(id: BuiltinId) -> &'static str {
         BuiltinId::AtomicU64 => "AtomicU64",
         BuiltinId::Ordering => "Ordering",
         BuiltinId::SliceIter => "SliceIter",
+        BuiltinId::PanicNone => "panic_none",
+        BuiltinId::PanicErr => "panic_err",
+        BuiltinId::ExpectFailed => "expect_failed",
     }
 }
 
@@ -1547,6 +1560,7 @@ const fn builtin_discriminant(id: BuiltinId) -> u8 {
         BuiltinId::AtomicU64 => 13,
         BuiltinId::Ordering => 14,
         BuiltinId::Allocator | BuiltinId::SliceIter => 15,
+        BuiltinId::PanicNone | BuiltinId::PanicErr | BuiltinId::ExpectFailed => 16,
     }
 }
 
@@ -1765,7 +1779,7 @@ mod tests {
     fn rendering_writes_source_spellings() {
         let mut arena = TyArena::new().expect("arena builds");
         let interner = Interner::new();
-        let program = Program::new(&interner).expect("program builds");
+        let program = Program::new().expect("program builds");
         let mut out = String::new();
         let i32_ty = arena.intern(Ty::Int(IntTy::I32)).expect("interns");
         render_ty(i32_ty, &arena, &interner, &program, &mut out).expect("renders");

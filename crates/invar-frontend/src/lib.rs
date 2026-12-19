@@ -38,7 +38,9 @@
 //!
 //! The modules carry unit tests over hand written sources, and the
 //! integration tests of this crate exercise the public lexer
-//! interface.
+//! interface. The corpus parse tests run the parser over every Invar
+//! source file of the repository: the driver cases, the examples,
+//! and the library modules all must parse without one diagnostic.
 
 pub mod ast;
 pub mod lexer;

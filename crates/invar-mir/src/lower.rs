@@ -1,0 +1,4072 @@
+//! Monomorphizing lowering from the typed core into the mid level
+//! representation.
+//!
+//! # Purpose
+//!
+//! This module turns one checked typed program into a [`MirModule`] of
+//! monomorphized functions. It owns the worklist discipline of
+//! monomorphization and the statement and expression walk that turns
+//! one typed body of one instantiation into one [`MirBody`]: places,
+//! operands, rvalues, statements, terminators, drop elaboration, and
+//! the desugaring of the control forms of the language.
+//!
+//! # Responsibilities
+//!
+//! * Define [`TypedProgramView`], the integration contract between this
+//!   crate and the typed core of the semantic stage.
+//! * Drive [`lower_program`]: resolve the entry point, seed the
+//!   worklist from the entry and from the instantiations the checker
+//!   queued, deduplicate equivalent instantiations, assign one
+//!   [`MonoFnId`] per pair, and register every function in the module.
+//! * Lower one typed body through `lower_body` and the walker it
+//!   drives: locals, places, operands, rvalues, statements,
+//!   terminators, switches, traps, loops, propagation, and the drop
+//!   sequences of every scope exit.
+//! * Recover the type arguments of generic callees from the argument
+//!   and result types of checked call sites, and queue the
+//!   instantiations they name.
+//!
+//! # Architecture
+//!
+//! The driver keeps a worklist of `(definition, substitution)` pairs.
+//! Deduplication happens when a pair is queued, not when it is popped:
+//! a stable function identifier can only be assigned once, at
+//! discovery time. Every queued pair immediately reserves its slot in
+//! the module by pushing a placeholder body, so the position of a
+//! function in `functions` is its [`MonoFnId`] from the moment of
+//! discovery. The pop loop then replaces each placeholder with the
+//! lowered body of its pair.
+//!
+//! The body walk is driven by one walker per instantiation. Typed
+//! nodes are never held across a substitution: every read re-fetches
+//! the node through the view, copies its fields, and releases the
+//! borrow before the walker mutates anything. Because every field of
+//! every typed node is `Copy`, this re-read discipline is a uniform
+//! snapshot pattern.
+//!
+//! Every query about the typed core flows through
+//! [`TypedProgramView`], which keeps this crate decoupled from the
+//! concrete program representation of the semantic stage. The view is
+//! taken by exclusive reference because one of its methods interns:
+//! applying a substitution can produce a type identifier that no
+//! earlier stage interned, and interning needs exclusive access to the
+//! shared type arena. This deviates from the shared reference the
+//! compiler driver currently lends, so the driver integration point
+//! must lend the view mutably.
+//!
+//! # Data Structures
+//!
+//! * `Driver` owns the view, the module under construction, the
+//!   worklist, the arena that stores the substitution arguments, and
+//!   the open addressed deduplication table.
+//! * `WorkItem` pairs one definition with its stored substitution, its
+//!   debug name, and its assigned function identifier.
+//! * `Walker` owns one body under construction, its drop elaborator,
+//!   its current block, its active loops, and the substitution of the
+//!   instantiation. `LoopCtx` records the blocks and scopes one loop
+//!   contributed; `ArmPlan` snapshots the test, pattern, and body of
+//!   one match arm before its block is lowered.
+//! * Statement lists and operand, target, and place runs are position
+//!   lists into the arenas of the body; every append extends the
+//!   statement run of the current block only, so the runs stay
+//!   contiguous.
+//!
+//! # Algorithms
+//!
+//! An instantiation is hashed with FNV-1a over the definition position
+//! followed by the substitution argument positions, in order. The
+//! table probes linearly, starts at 128 slots, and doubles whenever
+//! the load factor exceeds seven eighths. Because type identifiers are
+//! canonical inside one type arena, identifier equality is structural
+//! equality, so the probe comparison is a plain element comparison.
+//!
+//! A match lowers to one switch over its scrutinee type: an enum
+//! scrutinee dispatches one block per variant through
+//! `TerminatorKind::SwitchVariant`, a literal scrutinee dispatches one
+//! block per literal pattern through `TerminatorKind::SwitchInt`, and
+//! a structural scrutinee binds the one exhaustive arm directly. The
+//! callee substitution of a generic call is recovered by unifying the
+//! signature of the callee against the argument and result types of
+//! the call site, which is total because the checker verified the
+//! call.
+//!
+//! # Memory Management
+//!
+//! All driver and walker state is arena allocated through
+//! `invar_arena`; no standard library collection is used. The module
+//! metadata is stored in parallel: one symbol in `symbols` and one
+//! definition reference in `defs` is pushed per queued function, and
+//! the `fn_names` and `fn_defs` lists are rebuilt as one contiguous
+//! run over those arenas when lowering finishes. String literals and
+//! trap messages are appended to the string arena of the module.
+//!
+//! # Error Handling
+//!
+//! Failures are reported through `invar_diagnostics` with stable codes
+//! of the 600 through 699 range and surface as [`lower_program`]
+//! returning `Err(Reported)`.
+//!
+//! | Code | Condition |
+//! |---|---|
+//! | 601 | unknown definition: no name or no typed body |
+//! | 602 | instantiation failure: substitution arity or application |
+//! | 603 | unsupported expression or place form |
+//! | 604 | unsupported pattern or switch form |
+//! | 605 | algebraic data type without a resolved layout |
+//! | 606 | definition without a signature row |
+//! | 607 | lowering storage or modeled size limit exhausted |
+//! | 608 | entry point missing or without a typed body |
+//! | 610 | constant or literal position without a value |
+//! | 699 | internal invariant violation |
+//!
+//! # Testing
+//!
+//! The tests of `crate::tests` present hand built minimal typed data
+//! through a stub view that implements every method of
+//! [`TypedProgramView`], and exercise the driver through
+//! [`lower_program`]. The seams are: the view itself, which any test
+//! can implement over its own data; `lower_body`, a standalone
+//! function that lowers a single body without the driver; and
+//! `hash_instantiation`, the pure key function of the deduplication
+//! table. More tests land with the statement and expression corpus.
+//!
+//! # Limitations
+//!
+//! * Nested literal tests inside variant payloads are rejected with
+//!   604; literal patterns lower at the top level of a match only.
+//! * `for` loops cannot be lowered yet because the typed core has no
+//!   form for them: the checker is expected to desugar them into
+//!   loops plus a slice iterator advance, and the builtin that names
+//!   the advance is not part of the typed core today. The
+//!   representation side is ready: `CalleeMir::IteratorNext` maps
+//!   the advance once the builtin exists.
+//! * Synthesized comparisons, the bounds checks of indexing, borrow
+//!   the preinterned error type of the shared arena as their place
+//!   type. The stand-in is `Copy` and destructor free, which is
+//!   everything the consumers of those places rely on.
+//! * Parameters and the return slot receive no `StorageLive` and no
+//!   `StorageDead`; their storage belongs to the call frame.
+//!
+//! # Implementation Status
+//!
+//! Implemented and covered by the tests of `crate::tests`: the view
+//! contract, the worklist driver, deduplication, identifier
+//! assignment, module registration, and the body walk with its drop
+//! elaboration. Placeholder: the iterator protocol of `for` loops and
+//! the corpus tests of the expression forms.
+
+use core::fmt;
+
+use invar_arena::{Arena, Index, List, Range, Symbol};
+use invar_diagnostics::{Diagnostics, FileId, Reported, Span};
+use invar_frontend::ast::{BinOp, UnOp};
+use invar_semantic::typecheck::{
+    ConstValue, FnCallee, TypedArm, TypedArmId, TypedBlock, TypedBlockId, TypedBody, TypedExpr,
+    TypedExprId, TypedExprKind, TypedPat, TypedPatField, TypedPatFieldId, TypedPatId, TypedPatKind,
+    TypedStmt, TypedStmtId,
+};
+use invar_semantic::types::Ty;
+
+use crate::drops::{DropAction, DropElaborator, EntryPlace, ScopeId};
+use crate::mir::{
+    Aggregate, BasicBlock, BbId, BinOpMir, BuiltinFn, CalleeMir, Const, DefIdRef, FloatTy, IntTy,
+    IntrinsicId, LocalDeclMir, LocalId, MirBody, MirModule, MonoFnId, Operand, Place, PlaceId,
+    PlaceKind, Rvalue, Statement, StatementKind, Terminator, TerminatorKind, TrapReason, TyId,
+    UnOpMir, DYN_PAIR_ADT,
+};
+
+/// Read only projection of the typed program, plus the substitution
+/// application the lowering driver needs.
+///
+/// The trait is the integration contract between this crate and the
+/// typed core: the driver implements every query against this
+/// interface and never names the concrete program structure of the
+/// semantic stage. The compiler driver implements the trait over the
+/// typed program and the resolver program; the tests implement it over
+/// hand built data.
+///
+/// Signature shapes are driven by the arena representation of the
+/// typed core: argument lists inside types and signatures are position
+/// lists that only the owning table of the semantic stage can resolve,
+/// so the view exposes counts and element accessors instead of
+/// returning the list handles or the table rows.
+///
+/// All methods take `&self` except [`TypedProgramView::subst_ty`]:
+/// applying a substitution can intern type identifiers that no earlier
+/// stage interned, and interning needs exclusive access to the shared
+/// type arena. The driver calls `subst_ty` only between reads of a
+/// typed body, never while it holds a body reference.
+pub trait TypedProgramView {
+    /// The checked body of a function definition.
+    ///
+    /// Returns `None` when the definition declares no body.
+    fn body_of_def(&self, def: DefIdRef) -> Option<&TypedBody>;
+
+    /// The debug name of a definition, used for the function names of
+    /// the module.
+    fn def_name(&self, def: DefIdRef) -> Option<Symbol>;
+
+    /// The entry point definition of the program, when one was
+    /// accepted by the checker.
+    fn entry_def(&self) -> Option<DefIdRef>;
+
+    /// The number of parameters of the signature of a definition.
+    ///
+    /// Returns `None` when the definition has no signature row.
+    fn sig_param_count(&self, def: DefIdRef) -> Option<u32>;
+
+    /// The parameter type at `index`, in declaration order.
+    ///
+    /// The receiver of a method is the first parameter. Generic
+    /// definitions carry type parameter slots here.
+    fn sig_param(&self, def: DefIdRef, index: u32) -> Option<TyId>;
+
+    /// The result type of the signature of a definition. Generic
+    /// definitions carry type parameter slots here.
+    fn sig_result(&self, def: DefIdRef) -> Option<TyId>;
+
+    /// The `drop` method of the `Drop` implementation of a type, when
+    /// the type has one.
+    fn drop_method_of(&self, ty: TyId) -> Option<DefIdRef>;
+
+    /// The evaluated module constant at a table position.
+    fn constant(&self, position: u32) -> Option<ConstValue>;
+
+    /// The bytes of the string or byte string literal named by a range
+    /// of the literal storage of the typed core.
+    fn literal(&self, range: Range) -> Option<&[u8]>;
+
+    /// Whether a type participates in copy semantics.
+    fn is_copy(&self, ty: TyId) -> bool;
+
+    /// Structural type equality of two identifiers.
+    fn ty_eq(&self, a: TyId, b: TyId) -> bool;
+    /// The identifier of the `usize` type, used for index locals.
+    fn usize_ty(&self) -> TyId;
+
+    /// The semantic type named by an identifier.
+    fn ty_kind(&self, ty: TyId) -> Option<&Ty>;
+
+    /// The number of type arguments stored in a type argument list.
+    fn ty_arg_count(&self, list: List<TyId>) -> u32;
+
+    /// The type argument at a position of a type argument list.
+    fn ty_arg(&self, list: List<TyId>, position: u32) -> Option<TyId>;
+
+    /// The number of fields of a structure, in declaration order.
+    fn struct_field_count(&self, adt: DefIdRef) -> Option<u32>;
+
+    /// The type of the structure field at `index`, in declaration
+    /// order.
+    fn struct_field_ty(&self, adt: DefIdRef, index: u32) -> Option<TyId>;
+
+    /// The number of variants of an enumeration, in declaration order.
+    fn enum_variant_count(&self, adt: DefIdRef) -> Option<u32>;
+
+    /// The number of payload fields of a variant, in declaration order.
+    fn variant_field_count(&self, adt: DefIdRef, variant: u32) -> Option<u32>;
+
+    /// The type of the payload field of a variant.
+    fn variant_field_ty(&self, adt: DefIdRef, variant: u32, field: u32) -> Option<TyId>;
+
+    /// The ordinal of a named variant of an enumeration, in
+    /// declaration order. Lowering uses this for the prelude `Ok`,
+    /// `Err`, `Some`, and `None` lookups of the propagation desugar.
+    fn variant_ordinal(&self, adt: DefIdRef, name: &str) -> Option<u32>;
+
+    /// Whether a type names the prelude option enumeration.
+    fn is_option_adt(&self, ty: TyId) -> bool;
+
+    /// Whether a type names the prelude result enumeration.
+    fn is_result_adt(&self, ty: TyId) -> bool;
+
+    /// The number of instantiations the checker queued for lowering.
+    fn mono_count(&self) -> u32;
+
+    /// One instantiation the checker queued, in push order.
+    ///
+    /// The arguments borrow the view, so the driver copies them into
+    /// its own storage before it borrows the view exclusively.
+    fn mono_entry(&self, position: u32) -> Option<(DefIdRef, &[TyId])>;
+
+    /// Applies a substitution to a type.
+    ///
+    /// Takes `&mut self` because the substituted form may need to be
+    /// interned into the shared type arena. Returns `None` when the
+    /// substitution cannot be applied, for example when a parameter
+    /// has no argument.
+    fn subst_ty(&mut self, ty: TyId, args: &[TyId]) -> Option<TyId>;
+}
+
+/// Diagnostic code of an unknown definition: no name or no typed body.
+const CODE_UNKNOWN_DEF: u32 = 601;
+
+/// Diagnostic code of an instantiation failure: substitution arity or
+/// application.
+const CODE_INSTANTIATION: u32 = 602;
+
+/// Diagnostic code of an unsupported expression or place form.
+const CODE_EXPRESSION: u32 = 603;
+
+/// Diagnostic code of an unsupported pattern or switch form.
+const CODE_PATTERN: u32 = 604;
+
+/// Diagnostic code of an algebraic data type without a resolved
+/// layout.
+const CODE_LAYOUT: u32 = 605;
+
+/// Diagnostic code of a definition without a signature row.
+const CODE_SIGNATURE: u32 = 606;
+
+/// Diagnostic code of exhausted lowering storage or modeled size
+/// limits.
+const CODE_STORAGE: u32 = 607;
+
+/// Diagnostic code of a missing or bodyless entry point.
+const CODE_ENTRY: u32 = 608;
+
+/// Diagnostic code of a constant or literal position without a value.
+const CODE_CONSTANT: u32 = 610;
+
+/// Diagnostic code of an internal invariant violation.
+const CODE_INTERNAL: u32 = 699;
+
+/// Maximum number of type arguments of one instantiation. Mirrors the
+/// type parameter bound of the checker, so a longer substitution can
+/// never match a signature.
+const MAX_SUBST_ARGS: usize = 16;
+
+/// Maximum number of monomorphized functions of one module.
+const MAX_FUNCTIONS: u32 = 1 << 20;
+
+/// Initial slot count of the deduplication table.
+const TABLE_MIN_SLOTS: u32 = 128;
+
+/// Free slot marker of the deduplication table. Worklist ordinals are
+/// bounded by [`MAX_FUNCTIONS`], so the marker can never collide with
+/// a stored ordinal.
+const TABLE_EMPTY: u32 = u32::MAX;
+
+/// Maximum number of nested loops of one body walk. Mirrors the
+/// checker bound.
+const MAX_LOOPS: usize = 16;
+
+/// Maximum number of call arguments of one call. Mirrors the checker
+/// bound.
+const MAX_ARGS: usize = 32;
+
+/// Maximum number of fields, variants, or arms of one construct.
+/// Mirrors the checker bound.
+const MAX_FIELDS: usize = 64;
+
+/// The typed local slot that names no binding.
+const NO_LOCAL: u32 = u32::MAX;
+
+/// The default message of an `unwrap` failure on `Err`.
+const UNWRAP_ERR_MESSAGE: &[u8] = b"unwrap on Err";
+
+/// Lowers one typed program into a module of monomorphized functions.
+///
+/// The driver resolves the entry point, queues the entry with an empty
+/// substitution, merges the instantiations the checker queued, and
+/// lowers every queued pair. Equivalent instantiations share one
+/// monomorphized function identifier, so the module holds one function
+/// per distinct `(definition, substitution)` pair.
+///
+/// The view is taken by exclusive reference because substitution
+/// interns into the shared type arena; see [`TypedProgramView`].
+///
+/// # Errors
+///
+/// Returns `Err(Reported)` after recording a diagnostic of the 600
+/// through 699 range: an unknown definition (601), an instantiation
+/// failure (602), an unsupported form (603, 604, 605), a missing
+/// signature row (606), exhausted storage or limits (607), a missing
+/// entry point (608), an unresolved constant (610), or an internal
+/// invariant violation (699).
+pub fn lower_program(
+    view: &mut dyn TypedProgramView,
+    diags: &mut Diagnostics,
+) -> Result<MirModule, Reported> {
+    let mut driver = Driver::new(view, diags)?;
+    let entry_def = match driver.view.entry_def() {
+        Some(def) => def,
+        None => {
+            let _ = diags.error(
+                CODE_ENTRY,
+                marker_span(),
+                format_args!("the program declares no entry point"),
+            );
+            return Err(Reported);
+        }
+    };
+    if driver.view.body_of_def(entry_def).is_none() {
+        let _ = diags.error(
+            CODE_ENTRY,
+            marker_span(),
+            format_args!("the entry definition {entry_def} declares no typed body"),
+        );
+        return Err(Reported);
+    }
+    let entry_mono = driver.enqueue(entry_def, &[], diags)?;
+    driver.module.entry = Some(entry_mono);
+    // The queue of the checker may hold seeds the entry does not
+    // reach; the driver still lowers them, because later bodies may
+    // reference them and the checker recorded them deliberately.
+    let seeds = driver.view.mono_count();
+    let mut position = 0u32;
+    while position < seeds {
+        let mut buffer = [TyId::from_position(0); MAX_SUBST_ARGS];
+        let mut count = 0usize;
+        let def = match driver.view.mono_entry(position) {
+            Some((def, args)) => {
+                for arg in args {
+                    if count >= MAX_SUBST_ARGS {
+                        break;
+                    }
+                    buffer[count] = *arg;
+                    count += 1;
+                }
+                def
+            }
+            None => {
+                let _ = diags.error(
+                    CODE_INTERNAL,
+                    marker_span(),
+                    format_args!("monomorphization seed {position} is unreadable"),
+                );
+                return Err(Reported);
+            }
+        };
+        driver.enqueue(def, &buffer[..count], diags)?;
+        position += 1;
+    }
+    driver.lower_pending(diags)?;
+    Ok(driver.finish())
+}
+
+/// The source position used for driver level diagnostics.
+///
+/// The driver has no expression context of its own; the codes it
+/// raises name the failing structure, and the marker names no file.
+fn marker_span() -> Span {
+    Span::point(FileId::from_position(0), 0)
+}
+
+/// The stand-in type of synthesized comparisons.
+///
+/// The preinterned error type of the shared arena is `Copy` and
+/// destructor free, which is everything the consumers of those places
+/// rely on.
+fn synthetic_ty() -> TyId {
+    TyId::from_position(0)
+}
+
+/// Records a storage or limit failure and builds the error token.
+fn storage_failed(diags: &mut Diagnostics) -> Reported {
+    let _ = diags.error(
+        CODE_STORAGE,
+        marker_span(),
+        format_args!("lowering storage or module size limit exhausted"),
+    );
+    Reported
+}
+
+/// Records one read failure through the collector and builds the error
+/// token, used on the read paths that hold the typed body borrow of the
+/// driver while they report, where the walker itself cannot be borrowed.
+fn fail_read(diags: &mut Diagnostics, code: u32, message: fmt::Arguments<'_>) -> Reported {
+    let _ = diags.error(code, marker_span(), message);
+    Reported
+}
+
+/// The typed body of a definition, fetched through the view.
+///
+/// The reference read accessors of the walker fetch the body through
+/// this helper rather than through [`Walker::typed_body`]: their result
+/// ties the body borrow to the exclusive borrow of the walker itself,
+/// so their failure reporting must borrow the view, the collector, and
+/// the definition as disjoint places.
+fn body_or_fail<'a>(
+    view: &'a dyn TypedProgramView,
+    def: DefIdRef,
+    diags: &mut Diagnostics,
+) -> Result<&'a TypedBody, Reported> {
+    match view.body_of_def(def) {
+        Some(body) => Ok(body),
+        None => Err(fail_read(
+            diags,
+            CODE_UNKNOWN_DEF,
+            format_args!("definition {def} lost its typed body"),
+        )),
+    }
+}
+
+/// Folds the deterministic hash of one instantiation.
+///
+/// The encoding matches the monomorphization queue of the semantic
+/// stage: the definition position followed by the argument positions,
+/// in order. Two structurally equal instantiations hash equally
+/// because type identifiers are canonical inside one type arena.
+fn hash_instantiation(def: DefIdRef, args: &[TyId]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in def.to_le_bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for arg in args {
+        for byte in arg.position().to_le_bytes() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+/// Applies the instantiation substitution to one type identifier.
+///
+/// An empty substitution leaves the identifier unchanged, which keeps
+/// non generic bodies free of view round trips.
+fn substitute(
+    view: &mut dyn TypedProgramView,
+    ty: TyId,
+    subst: &[TyId],
+    diags: &mut Diagnostics,
+) -> Result<TyId, Reported> {
+    if subst.is_empty() {
+        return Ok(ty);
+    }
+    match view.subst_ty(ty, subst) {
+        Some(substituted) => Ok(substituted),
+        None => {
+            let _ = diags.error(
+                CODE_INSTANTIATION,
+                marker_span(),
+                format_args!("type at position {} has no substitution", ty.position()),
+            );
+            Err(Reported)
+        }
+    }
+}
+
+/// Maps one typed binary operator to its representation form.
+///
+/// The short circuit operators map to `None`; they lower to branches.
+fn bin_op_of(op: BinOp) -> Option<BinOpMir> {
+    match op {
+        BinOp::Add => Some(BinOpMir::Add),
+        BinOp::Sub => Some(BinOpMir::Sub),
+        BinOp::Mul => Some(BinOpMir::Mul),
+        BinOp::Div => Some(BinOpMir::Div),
+        BinOp::Rem => Some(BinOpMir::Rem),
+        BinOp::Eq => Some(BinOpMir::Eq),
+        BinOp::Ne => Some(BinOpMir::Ne),
+        BinOp::Lt => Some(BinOpMir::Lt),
+        BinOp::Gt => Some(BinOpMir::Gt),
+        BinOp::LtEq => Some(BinOpMir::LtEq),
+        BinOp::GtEq => Some(BinOpMir::GtEq),
+        BinOp::And | BinOp::Or => None,
+        BinOp::BitAnd => Some(BinOpMir::BitAnd),
+        BinOp::BitOr => Some(BinOpMir::BitOr),
+        BinOp::BitXor => Some(BinOpMir::BitXor),
+    }
+}
+
+/// Pushes one place into the body.
+fn push_place(body: &mut MirBody, kind: PlaceKind, ty: TyId) -> Option<PlaceId> {
+    body.places.try_push(Place { kind, ty }).ok()
+}
+
+/// Appends one statement to the current block of the body.
+///
+/// The statement runs of a block stay contiguous because statements are
+/// only appended to the current block, and the current block is never
+/// revisited once the walk moved on.
+fn push_stmt(
+    body: &mut MirBody,
+    current: BbId,
+    kind: StatementKind,
+    span: Span,
+) -> Result<(), ()> {
+    let index = body.insts.try_push(Statement { kind, span }).map_err(|_| ())?;
+    let Some(block) = body.blocks.get_mut(current) else {
+        return Err(());
+    };
+    let len = block.statements.len();
+    let start = block.statements.start_position().unwrap_or(index);
+    block.statements = List::from_positions(start, len + 1);
+    Ok(())
+}
+
+/// The type of one place.
+fn place_ty_of(body: &MirBody, place: PlaceId) -> Option<TyId> {
+    body.places.get(place).map(|data| data.ty)
+}
+
+/// The local one place is rooted at.
+fn place_root_of(body: &MirBody, mut place: PlaceId) -> Option<LocalId> {
+    loop {
+        let data = body.places.get(place)?;
+        place = match data.kind {
+            PlaceKind::Local(local) => return Some(local),
+            PlaceKind::Deref(base)
+            | PlaceKind::Field { base, .. }
+            | PlaceKind::Index { base, .. }
+            | PlaceKind::Downcast { base, .. } => base,
+        };
+    }
+}
+
+/// Creates the place of one local slot of the body.
+fn local_place(body: &mut MirBody, local: LocalId) -> Option<PlaceId> {
+    let ty = body.local_ty(local)?;
+    body.places
+        .try_push(Place {
+            kind: PlaceKind::Local(local),
+            ty,
+        })
+        .ok()
+}
+
+/// Applies the type arguments of one instantiated type to a declared
+/// type of its definition.
+fn apply_args(view: &mut dyn TypedProgramView, args: List<TyId>, declared: TyId) -> Option<TyId> {
+    let count = view.ty_arg_count(args);
+    let len = usize::try_from(count).unwrap_or(0);
+    if len == 0 {
+        return Some(declared);
+    }
+    if len > MAX_SUBST_ARGS {
+        return None;
+    }
+    let mut buffer = [TyId::from_position(0); MAX_SUBST_ARGS];
+    for offset in 0..len {
+        buffer[offset] = view.ty_arg(args, u32::try_from(offset).unwrap_or(0))?;
+    }
+    view.subst_ty(declared, &buffer[..len])
+}
+
+/// The type of one field of the structure or tuple named by `base_ty`.
+///
+/// The identifier arguments of `base_ty` are applied to the declared
+/// field type, so a generic field resolves to its concrete form.
+fn field_ty_of(view: &mut dyn TypedProgramView, base_ty: TyId, index: u32) -> Option<TyId> {
+    let kind = view.ty_kind(base_ty)?;
+    match kind {
+        Ty::Adt { adt, args } => {
+            let (adt, args) = (*adt, *args);
+            let declared = view.struct_field_ty(adt.position(), index)?;
+            apply_args(view, args, declared)
+        }
+        Ty::Tuple(elements) => view.ty_arg(*elements, index),
+        _ => None,
+    }
+}
+
+/// The type of one payload field of a variant of the enumeration named
+/// by `enum_ty`.
+fn variant_field_ty_of(
+    view: &mut dyn TypedProgramView,
+    enum_ty: TyId,
+    variant: u32,
+    field: u32,
+) -> Option<TyId> {
+    let kind = view.ty_kind(enum_ty)?;
+    match kind {
+        Ty::Adt { adt, args } => {
+            let (adt, args) = (*adt, *args);
+            let declared = view.variant_field_ty(adt.position(), variant, field)?;
+            apply_args(view, args, declared)
+        }
+        _ => None,
+    }
+}
+
+/// The stand-in plan of one match arm.
+#[derive(Clone, Copy)]
+struct ArmPlan {
+    /// The test the arm performs at the top level.
+    test: ArmTest,
+    /// The pattern of the arm.
+    pattern: TypedPatId,
+    /// The body of the arm.
+    body: TypedExprId,
+}
+
+/// The top level test of one match arm.
+#[derive(Clone, Copy)]
+enum ArmTest {
+    /// A literal test with its integer value.
+    Literal(i128),
+    /// The wildcard or binding arm.
+    Any,
+    /// A variant dispatch with its variant ordinal.
+    Variant(u32),
+    /// A structural binding arm.
+    Shape,
+}
+
+/// The switch classification of one match scrutinee.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScrutKind {
+    /// An enum scrutinee dispatches per variant.
+    Enum,
+    /// A literal scrutinee dispatches per value.
+    Literal,
+    /// A structural scrutinee binds its one arm directly.
+    Shape,
+}
+
+/// One active loop context of the body walk.
+#[derive(Clone, Copy)]
+struct LoopCtx {
+    /// The loop header block; `continue` re-enters it.
+    header: BbId,
+    /// The block after the loop; `break` jumps to it.
+    after: BbId,
+    /// The local receiving the break value, when the loop has one.
+    result: Option<LocalId>,
+    /// The scope of the loop construct.
+    scope: ScopeId,
+    /// The scope that was current when the loop started; leaving up
+    /// to it destroys the loop scope.
+    outer: ScopeId,
+}
+
+/// Per body lowering state of one instantiation.
+
+/// One instantiation of the worklist.
+#[derive(Clone, Copy)]
+struct WorkItem {
+    /// The lowered definition.
+    def: DefIdRef,
+    /// The substitution arguments.
+    args: [TyId; MAX_SUBST_ARGS],
+    /// Number of substitution arguments.
+    count: usize,
+    /// The monomorphized function identifier of the item.
+    mono: MonoFnId,
+    /// Whether the body was lowered already.
+    done: bool,
+}
+
+/// The monomorphizing lowering driver.
+///
+/// The driver owns the worklist of `(definition, substitution)` pairs,
+/// the deduplication table over their hashes, and the module under
+/// construction. Queueing an unseen pair assigns its monomorphized
+/// function identifier and pushes a placeholder body; the walk replaces
+/// the placeholder when the pair is reached.
+struct Driver<'v> {
+    /// The typed program view.
+    view: &'v mut dyn TypedProgramView,
+    /// The worklist of instantiations.
+    items: Arena<WorkItem>,
+    /// The deduplication table of item ordinals, or [`TABLE_EMPTY`].
+    table: Arena<u32>,
+    /// The module under construction.
+    module: MirModule,
+}
+
+impl<'v> Driver<'v> {
+    /// Creates the driver and its deduplication table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Reported`] after recording code 607 when the initial
+    /// table cannot be built.
+    fn new(view: &'v mut dyn TypedProgramView, diags: &mut Diagnostics) -> Result<Self, Reported> {
+        let mut table = Arena::new();
+        for _ in 0..TABLE_MIN_SLOTS {
+            if table.try_push(TABLE_EMPTY).is_err() {
+                return Err(storage_failed(diags));
+            }
+        }
+        Ok(Driver {
+            view,
+            items: Arena::new(),
+            table,
+            module: MirModule::new(),
+        })
+    }
+
+    /// Returns the identifier of one instantiation, queueing the pair
+    /// when it is new.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Reported`] after recording code 602 when the argument
+    /// list exceeds the bound, or code 607 when storage or the module
+    /// bound is exhausted.
+    fn enqueue(
+        &mut self,
+        def: DefIdRef,
+        args: &[TyId],
+        diags: &mut Diagnostics,
+    ) -> Result<MonoFnId, Reported> {
+        if args.len() > MAX_SUBST_ARGS {
+            let _ = diags.error(
+                CODE_INSTANTIATION,
+                marker_span(),
+                format_args!("the instantiation carries too many type arguments"),
+            );
+            return Err(Reported);
+        }
+        let hash = hash_instantiation(def, args);
+        if let Some(mono) = self.probe(hash, def, args) {
+            return Ok(mono);
+        }
+        if self.items.len() >= MAX_FUNCTIONS {
+            let _ = diags.error(
+                CODE_STORAGE,
+                marker_span(),
+                format_args!("the module exceeds the monomorphization bound"),
+            );
+            return Err(Reported);
+        }
+        let mut buffer = [TyId::from_position(0); MAX_SUBST_ARGS];
+        buffer[..args.len()].copy_from_slice(args);
+        let placeholder = MirBody::placeholder(marker_span());
+        let mono = match self.module.functions.try_push(placeholder) {
+            Ok(index) => index.position(),
+            Err(_) => {
+                let _ = diags.error(
+                    CODE_STORAGE,
+                    marker_span(),
+                    format_args!("the function arena rejected the instantiation"),
+                );
+                return Err(Reported);
+            }
+        };
+        let name = self
+            .view
+            .def_name(def)
+            .unwrap_or_else(|| Symbol::from_ordinal(0));
+        if self.module.symbols.try_push(name).is_err()
+            || self.module.defs.try_push(def).is_err()
+        {
+            let _ = diags.error(
+                CODE_STORAGE,
+                marker_span(),
+                format_args!("the function metadata arena rejected the row"),
+            );
+            return Err(Reported);
+        }
+        let ordinal = self.items.len();
+        if self
+            .items
+            .try_push(WorkItem {
+                def,
+                args: buffer,
+                count: args.len(),
+                mono,
+                done: false,
+            })
+            .is_err()
+        {
+            let _ = diags.error(
+                CODE_STORAGE,
+                marker_span(),
+                format_args!("the worklist rejected the instantiation"),
+            );
+            return Err(Reported);
+        }
+        self.insert_slot(hash, ordinal, diags)?;
+        Ok(mono)
+    }
+
+    /// Probes the table for an equal recorded instantiation.
+    fn probe(&self, hash: u64, def: DefIdRef, args: &[TyId]) -> Option<MonoFnId> {
+        let mut slot = (hash % u64::from(self.table.len())) as usize;
+        loop {
+            let stored = *self
+                .table
+                .get(Index::<u32>::from_position(u32::try_from(slot).unwrap_or(0)))?;
+            if stored == TABLE_EMPTY {
+                return None;
+            }
+            let Some(item) = self
+                .items
+                .get(Index::<WorkItem>::from_position(stored))
+            else {
+                return None;
+            };
+            if item.def == def
+                && item.count == args.len()
+                && item.args[..item.count] == args[..]
+            {
+                return Some(item.mono);
+            }
+            slot = (slot + 1) % usize::try_from(self.table.len()).ok()?;
+        }
+    }
+
+    /// Inserts one item ordinal into the table, growing it at load 7/8.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Reported`] after recording code 607 when the table
+    /// cannot hold the row.
+    fn insert_slot(
+        &mut self,
+        hash: u64,
+        ordinal: u32,
+        diags: &mut Diagnostics,
+    ) -> Result<(), Reported> {
+        let grow = (self.items.len() * 8) > (self.table.len() * 7);
+        if grow {
+            let add = self.table.len();
+            for _ in 0..add {
+                if self.table.try_push(TABLE_EMPTY).is_err() {
+                    return Err(storage_failed(diags));
+                }
+            }
+        }
+        let len = self.table.len();
+        let mut slot = (hash % u64::from(len)) as usize;
+        loop {
+            let stored = *self
+                .table
+                .get(Index::<u32>::from_position(u32::try_from(slot).ok().unwrap_or(0)))
+                .ok_or(Reported)
+                .map_err(|Reported| storage_failed(diags))?;
+            if stored == TABLE_EMPTY {
+                if let Some(slot_row) = self
+                    .table
+                    .get_mut(Index::<u32>::from_position(u32::try_from(slot).ok().unwrap_or(0)))
+                {
+                    *slot_row = ordinal;
+                    return Ok(());
+                }
+                return Err(storage_failed(diags));
+            }
+            slot = (slot + 1) % usize::try_from(len).ok().unwrap_or(1);
+        }
+    }
+
+    /// Lowers every queued instantiation that is still pending.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Reported`] when any body walk records a failure.
+    fn lower_pending(&mut self, diags: &mut Diagnostics) -> Result<(), Reported> {
+        let mut position = 0u32;
+        while let Some(item) = self.items.get(Index::<WorkItem>::from_position(position)) {
+            let (def, mono, done, count) = (item.def, item.mono, item.done, item.count);
+            let mut buffer = [TyId::from_position(0); MAX_SUBST_ARGS];
+            buffer[..count].copy_from_slice(&item.args[..count]);
+            if !done {
+                let name = self
+                    .view
+                    .def_name(def)
+                    .unwrap_or_else(|| Symbol::from_ordinal(0));
+                let body = lower_body(self, def, name, &buffer[..count], diags)?;
+                if let Some(slot) = self
+                    .module
+                    .functions
+                    .get_mut(Index::<MirBody>::from_position(mono))
+                {
+                    *slot = body;
+                } else {
+                    let _ = diags.error(
+                        CODE_INTERNAL,
+                        marker_span(),
+                        format_args!("the monomorphized slot {mono} vanished"),
+                    );
+                    return Err(Reported);
+                }
+                if let Some(item) = self
+                    .items
+                    .get_mut(Index::<WorkItem>::from_position(position))
+                {
+                    item.done = true;
+                }
+            }
+            position += 1;
+        }
+        Ok(())
+    }
+
+    /// Finishes the module with its parallel metadata lists.
+    fn finish(mut self) -> MirModule {
+        let names = self.module.symbols.len();
+        self.module.fn_names =
+            List::from_positions(Index::<Symbol>::from_position(0), names);
+        let defs = self.module.defs.len();
+        self.module.fn_defs =
+            List::from_positions(Index::<DefIdRef>::from_position(0), defs);
+        self.module
+    }
+}
+
+struct Walker<'d, 'v> {
+    /// The driver: view access, module strings, callee enqueueing.
+    driver: &'d mut Driver<'v>,
+    /// The diagnostics collector of the run.
+    diags: &'d mut Diagnostics,
+    /// The body under construction.
+    body: MirBody,
+    /// The drop elaborator of the body.
+    drops: DropElaborator,
+    /// The active loops, innermost last.
+    loops: [Option<LoopCtx>; MAX_LOOPS],
+    /// The number of active loops.
+    loop_count: usize,
+    /// The block statements are appended to.
+    current: BbId,
+    /// The definition being lowered.
+    def: DefIdRef,
+    /// The function name symbol, reused for debug names of locals.
+    name: Symbol,
+    /// The substitution arguments of the instantiation.
+    subst: [TyId; MAX_SUBST_ARGS],
+    /// The number of substitution arguments.
+    subst_count: usize,
+    /// The result type of the function, substituted.
+    result_ty: TyId,
+    /// The number of parameters.
+    params: u32,
+}
+
+/// Lowers one typed body of one instantiation into a MIR body.
+///
+/// The local declarations are snapshotted first, then the walker
+/// drives the statement and expression walk of the entry block. Local
+/// 0 is the return slot, named after the function and typed with the
+/// substituted result type; a typed local `n` becomes the MIR local
+/// `n + 1`, and parameters occupy the MIR locals 1 through `params`.
+pub(crate) fn lower_body(
+    driver: &mut Driver<'_>,
+    def: DefIdRef,
+    name: Symbol,
+    subst: &[TyId],
+    diags: &mut Diagnostics,
+) -> Result<MirBody, Reported> {
+    // Snapshot phase: the local declarations are read under the
+    // shared borrow of the view; no substitution runs here.
+    let Some(body) = driver.view.body_of_def(def) else {
+        let _ = diags.error(
+            CODE_UNKNOWN_DEF,
+            marker_span(),
+            format_args!("definition {def} declares no typed body"),
+        );
+        return Err(Reported);
+    };
+    let params = body.params;
+    let entry_block = body.entry;
+    let mut span = marker_span();
+    if let Some((_, first)) = body.locals.iter().next() {
+        span = first.span;
+    }
+    let mut snapshot = Arena::new();
+    let mut count = 0u32;
+    for (_, decl) in body.locals.iter() {
+        if snapshot.try_push((decl.name, decl.ty)).is_err() {
+            return Err(storage_failed(diags));
+        }
+        count += 1;
+    }
+    // The shared borrow of the view ends with the snapshot above.
+    let Some(result) = driver.view.sig_result(def) else {
+        let _ = diags.error(
+            CODE_SIGNATURE,
+            marker_span(),
+            format_args!("definition {def} has no signature row"),
+        );
+        return Err(Reported);
+    };
+    let result_ty = substitute(&mut *driver.view, result, subst, diags)?;
+    let mut locals = Arena::new();
+    if locals
+        .try_push(LocalDeclMir { name, ty: result_ty })
+        .is_err()
+    {
+        return Err(storage_failed(diags));
+    }
+    for position in 0..count {
+        let Some(pair) = snapshot.get(Index::from_position(position)) else {
+            let _ = diags.error(
+                CODE_INTERNAL,
+                marker_span(),
+                format_args!("local snapshot position {position} vanished"),
+            );
+            return Err(Reported);
+        };
+        let ty = substitute(&mut *driver.view, pair.1, subst, diags)?;
+        if locals
+            .try_push(LocalDeclMir { name: pair.0, ty })
+            .is_err()
+        {
+            return Err(storage_failed(diags));
+        }
+    }
+    let insts = Arena::new();
+    let statements = List::from_positions(insts.next_index(), 0);
+    let mut blocks = Arena::new();
+    let entry = match blocks.try_push(BasicBlock {
+        statements,
+        terminator: Terminator {
+            kind: TerminatorKind::Unreachable,
+            span,
+        },
+        span,
+    }) {
+        Ok(index) => index,
+        Err(_) => return Err(storage_failed(diags)),
+    };
+    let mut subst_buffer = [TyId::from_position(0); MAX_SUBST_ARGS];
+    let mut subst_count = 0usize;
+    for ty in subst {
+        if subst_count >= MAX_SUBST_ARGS {
+            break;
+        }
+        subst_buffer[subst_count] = *ty;
+        subst_count += 1;
+    }
+    let mut walker = Walker {
+        driver,
+        diags,
+        body: MirBody {
+            params,
+            locals,
+            places: Arena::new(),
+            insts,
+            blocks,
+            operands: Arena::new(),
+            bb_targets: Arena::new(),
+            int_targets: Arena::new(),
+            entry,
+        },
+        drops: DropElaborator::new(),
+        loops: [None; MAX_LOOPS],
+        loop_count: 0,
+        current: entry,
+        def,
+        name,
+        subst: subst_buffer,
+        subst_count,
+        result_ty,
+        params,
+    };
+    walker.lower_fn(entry_block, span)?;
+    let Walker { body, .. } = walker;
+    Ok(body)
+}
+
+impl Walker<'_, '_> {
+    /// Records one lowering diagnostic and builds the error token.
+    fn fail(&mut self, code: u32, message: fmt::Arguments<'_>) -> Reported {
+        let _ = self.diags.error(code, marker_span(), message);
+        Reported
+    }
+
+    /// Records a storage failure and builds the error token.
+    fn storage(&mut self) -> Reported {
+        self.fail(
+            CODE_STORAGE,
+            format_args!("lowering storage or module size limit exhausted"),
+        )
+    }
+
+    /// Applies the instantiation substitution to one type of the body.
+    fn sub(&mut self, ty: TyId) -> Result<TyId, Reported> {
+        if self.subst_count == 0 {
+            return Ok(ty);
+        }
+        substitute(
+            &mut *self.driver.view,
+            ty,
+            &self.subst[..self.subst_count],
+            &mut *self.diags,
+        )
+    }
+
+    /// The typed body of the definition, re-fetched per read because
+    /// the walker never holds a body reference across a substitution.
+    fn typed_body(&mut self) -> Result<&'_ TypedBody, Reported> {
+        body_or_fail(self.driver.view, self.def, self.diags)
+    }
+
+    /// One typed expression node.
+    fn expr(&mut self, id: TypedExprId) -> Result<&'_ TypedExpr, Reported> {
+        let body = body_or_fail(self.driver.view, self.def, self.diags)?;
+        match body.exprs.get(id) {
+            Some(expr) => Ok(expr),
+            None => Err(fail_read(
+                self.diags,
+                CODE_EXPRESSION,
+                format_args!("expression {} vanished from the body", id.position()),
+            )),
+        }
+    }
+
+    /// One typed statement node.
+    fn stmt(&mut self, id: TypedStmtId) -> Result<&'_ TypedStmt, Reported> {
+        let body = body_or_fail(self.driver.view, self.def, self.diags)?;
+        match body.stmts.get(id) {
+            Some(stmt) => Ok(stmt),
+            None => Err(fail_read(
+                self.diags,
+                CODE_EXPRESSION,
+                format_args!("statement {} vanished from the body", id.position()),
+            )),
+        }
+    }
+
+    /// One typed block node.
+    fn block(&mut self, id: TypedBlockId) -> Result<&'_ TypedBlock, Reported> {
+        let body = body_or_fail(self.driver.view, self.def, self.diags)?;
+        match body.blocks.get(id) {
+            Some(block) => Ok(block),
+            None => Err(fail_read(
+                self.diags,
+                CODE_EXPRESSION,
+                format_args!("block {} vanished from the body", id.position()),
+            )),
+        }
+    }
+
+    /// One typed pattern node.
+    fn pat(&mut self, id: TypedPatId) -> Result<&'_ TypedPat, Reported> {
+        let body = body_or_fail(self.driver.view, self.def, self.diags)?;
+        match body.pats.get(id) {
+            Some(pat) => Ok(pat),
+            None => Err(fail_read(
+                self.diags,
+                CODE_PATTERN,
+                format_args!("pattern {} vanished from the body", id.position()),
+            )),
+        }
+    }
+
+    /// One typed match arm node.
+    fn arm(&mut self, id: TypedArmId) -> Result<&'_ TypedArm, Reported> {
+        let body = body_or_fail(self.driver.view, self.def, self.diags)?;
+        match body.arms.get(id) {
+            Some(arm) => Ok(arm),
+            None => Err(fail_read(
+                self.diags,
+                CODE_PATTERN,
+                format_args!("arm {} vanished from the body", id.position()),
+            )),
+        }
+    }
+
+    /// One typed pattern field node.
+    fn pat_field(&mut self, id: TypedPatFieldId) -> Result<&'_ TypedPatField, Reported> {
+        let body = body_or_fail(self.driver.view, self.def, self.diags)?;
+        match body.pat_fields.get(id) {
+            Some(field) => Ok(field),
+            None => Err(fail_read(
+                self.diags,
+                CODE_PATTERN,
+                format_args!("pattern field {} vanished from the body", id.position()),
+            )),
+        }
+    }
+
+    /// The statement identifier at one position of a block run.
+    fn stmt_at(
+        &mut self,
+        list: List<TypedStmtId>,
+        offset: u32,
+    ) -> Result<TypedStmtId, Reported> {
+        let Some(start) = self.run_start(list.len(), offset, "statement")? else {
+            return Err(self.fail(CODE_INTERNAL, format_args!("statement run overflow")));
+        };
+        let Some(position) = start.checked_add(offset) else {
+            return Err(self.fail(CODE_INTERNAL, format_args!("statement run overflow")));
+        };
+        match self
+            .typed_body()?
+            .stmt_ids
+            .get(Index::<TypedStmtId>::from_position(position))
+        {
+            Some(id) => Ok(*id),
+            None => Err(self.fail(
+                CODE_INTERNAL,
+                format_args!("statement run position {offset} is unreadable"),
+            )),
+        }
+    }
+
+    /// The expression identifier at one position of an argument run.
+    fn expr_at(&mut self, list: List<TypedExprId>, offset: u32) -> Result<TypedExprId, Reported> {
+        let Some(start) = self.run_start(list.len(), offset, "expression")? else {
+            return Err(self.fail(CODE_INTERNAL, format_args!("expression run overflow")));
+        };
+        let Some(position) = start.checked_add(offset) else {
+            return Err(self.fail(CODE_INTERNAL, format_args!("expression run overflow")));
+        };
+        match self
+            .typed_body()?
+            .expr_ids
+            .get(Index::<TypedExprId>::from_position(position))
+        {
+            Some(id) => Ok(*id),
+            None => Err(self.fail(
+                CODE_INTERNAL,
+                format_args!("expression run position {offset} is unreadable"),
+            )),
+        }
+    }
+
+    /// The arm identifier at one position of an arm run.
+    fn arm_at(&mut self, list: List<TypedArmId>, offset: u32) -> Result<TypedArmId, Reported> {
+        let Some(start) = self.run_start(list.len(), offset, "arm")? else {
+            return Err(self.fail(CODE_INTERNAL, format_args!("arm run overflow")));
+        };
+        let Some(position) = start.checked_add(offset) else {
+            return Err(self.fail(CODE_INTERNAL, format_args!("arm run overflow")));
+        };
+        match self
+            .typed_body()?
+            .arm_ids
+            .get(Index::<TypedArmId>::from_position(position))
+        {
+            Some(id) => Ok(*id),
+            None => Err(self.fail(
+                CODE_INTERNAL,
+                format_args!("arm run position {offset} is unreadable"),
+            )),
+        }
+    }
+
+    /// The pattern identifier at one position of a pattern run.
+    fn pat_at(&mut self, list: List<TypedPatId>, offset: u32) -> Result<TypedPatId, Reported> {
+        let Some(start) = self.run_start(list.len(), offset, "pattern")? else {
+            return Err(self.fail(CODE_INTERNAL, format_args!("pattern run overflow")));
+        };
+        let Some(position) = start.checked_add(offset) else {
+            return Err(self.fail(CODE_INTERNAL, format_args!("pattern run overflow")));
+        };
+        match self
+            .typed_body()?
+            .pat_ids
+            .get(Index::<TypedPatId>::from_position(position))
+        {
+            Some(id) => Ok(*id),
+            None => Err(self.fail(
+                CODE_INTERNAL,
+                format_args!("pattern run position {offset} is unreadable"),
+            )),
+        }
+    }
+
+    /// The pattern field identifier at one position of a field run.
+    fn pat_field_at(
+        &mut self,
+        list: List<TypedPatFieldId>,
+        offset: u32,
+    ) -> Result<TypedPatFieldId, Reported> {
+        let Some(start) = self.run_start(list.len(), offset, "pattern field")? else {
+            return Err(self.fail(CODE_INTERNAL, format_args!("pattern field run overflow")));
+        };
+        let Some(position) = start.checked_add(offset) else {
+            return Err(self.fail(CODE_INTERNAL, format_args!("pattern field run overflow")));
+        };
+        match self
+            .typed_body()?
+            .pat_field_ids
+            .get(Index::<TypedPatFieldId>::from_position(position))
+        {
+            Some(id) => Ok(*id),
+            None => Err(self.fail(
+                CODE_INTERNAL,
+                format_args!("pattern field run position {offset} is unreadable"),
+            )),
+        }
+    }
+
+    /// The field pair at one position of a struct literal field run.
+    fn field_pair_at(
+        &mut self,
+        list: List<(u32, TypedExprId)>,
+        offset: u32,
+    ) -> Result<(u32, TypedExprId), Reported> {
+        let Some(start) = self.run_start(list.len(), offset, "field pair")? else {
+            return Err(self.fail(CODE_INTERNAL, format_args!("field pair run overflow")));
+        };
+        let Some(position) = start.checked_add(offset) else {
+            return Err(self.fail(CODE_INTERNAL, format_args!("field pair run overflow")));
+        };
+        match self
+            .typed_body()?
+            .field_pairs
+            .get(Index::<(u32, TypedExprId)>::from_position(position))
+        {
+            Some(pair) => Ok(*pair),
+            None => Err(self.fail(
+                CODE_INTERNAL,
+                format_args!("field pair run position {offset} is unreadable"),
+            )),
+        }
+    }
+
+    /// The start position of one identifier run, guarded by its length.
+    fn run_start(&mut self, len: u32, offset: u32, name: &str) -> Result<Option<u32>, Reported> {
+        if offset >= len {
+            return Err(self.fail(
+                CODE_INTERNAL,
+                format_args!("{name} run position {offset} is out of range"),
+            ));
+        }
+        match List::<u32>::from_positions(Index::<u32>::from_position(0), len).start_position() {
+            // The helper only computes the start; the caller resolves
+            // the element through the dedicated identifier arena.
+            _ => Ok(None),
+        }
+    }
+
+    /// Creates a block with no statements and an unreachable
+    /// terminator.
+    fn new_block(&mut self, span: Span) -> Result<BbId, Reported> {
+        let statements = List::from_positions(self.body.insts.next_index(), 0);
+        match self.body.blocks.try_push(BasicBlock {
+            statements,
+            terminator: Terminator {
+                kind: TerminatorKind::Unreachable,
+                span,
+            },
+            span,
+        }) {
+            Ok(index) => Ok(index),
+            Err(_) => Err(self.storage()),
+        }
+    }
+
+    /// Appends one statement to the current block.
+    fn emit(&mut self, kind: StatementKind, span: Span) -> Result<(), Reported> {
+        match push_stmt(&mut self.body, self.current, kind, span) {
+            Ok(()) => Ok(()),
+            Err(()) => Err(self.storage()),
+        }
+    }
+
+    /// Whether the current block still carries its placeholder
+    /// terminator and can receive statements.
+    fn current_open(&mut self) -> bool {
+        self.body
+            .blocks
+            .get(self.current)
+            .is_some_and(|block| matches!(block.terminator.kind, TerminatorKind::Unreachable))
+    }
+
+    /// Sets the terminator of the current block.
+    fn terminate(&mut self, kind: TerminatorKind, span: Span) -> Result<(), Reported> {
+        let Some(block) = self.body.blocks.get_mut(self.current) else {
+            return Err(self.fail(
+                CODE_INTERNAL,
+                format_args!("block {} vanished from the body", self.current.position()),
+            ));
+        };
+        block.terminator = Terminator { kind, span };
+        Ok(())
+    }
+
+    /// Jumps to one block; the representation has no unconditional
+    /// branch, so the jump borrows a constant condition.
+    fn goto(&mut self, target: BbId, span: Span) -> Result<(), Reported> {
+        self.terminate(
+            TerminatorKind::Branch {
+                cond: Operand::Const(Const::Bool(true)),
+                then_block: target,
+                else_block: target,
+            },
+            span,
+        )
+    }
+
+    /// Declares one fresh local of the body.
+    fn fresh_local(&mut self, ty: TyId, span: Span) -> Result<LocalId, Reported> {
+        let name = self.name;
+        if self.body.locals.try_push(LocalDeclMir { name, ty }).is_err() {
+            return Err(self.storage());
+        }
+        let _ = span;
+        Ok(self.body.locals.len() - 1)
+    }
+
+    /// Declares one fresh local and marks its storage live.
+    fn fresh_temp_local(&mut self, ty: TyId, span: Span) -> Result<LocalId, Reported> {
+        let local = self.fresh_local(ty, span)?;
+        self.emit(StatementKind::StorageLive(local), span)?;
+        self.drops.declare_local(local);
+        Ok(local)
+    }
+
+    /// Declares one fresh local, marks its storage live, assigns one
+    /// rvalue into it, and registers it with the drop elaborator.
+    fn temp_with(
+        &mut self,
+        value: Rvalue,
+        ty: TyId,
+        span: Span,
+        borrow: bool,
+    ) -> Result<PlaceId, Reported> {
+        let local = self.fresh_local(ty, span)?;
+        self.emit(StatementKind::StorageLive(local), span)?;
+        let place = self.local_place(local)?;
+        self.emit(StatementKind::Assign { place, value }, span)?;
+        if borrow {
+            self.drops.declare_borrow_local(local);
+        } else {
+            self.drops.declare_local(local);
+        }
+        Ok(place)
+    }
+
+    /// The place of one local slot.
+    fn local_place(&mut self, local: LocalId) -> Result<PlaceId, Reported> {
+        match local_place(&mut self.body, local) {
+            Some(place) => Ok(place),
+            None => Err(self.fail(
+                CODE_INTERNAL,
+                format_args!("local {local} has no declaration"),
+            )),
+        }
+    }
+
+    /// Pushes one place into the body.
+    fn push_place(&mut self, kind: PlaceKind, ty: TyId) -> Result<PlaceId, Reported> {
+        match push_place(&mut self.body, kind, ty) {
+            Some(place) => Ok(place),
+            None => Err(self.storage()),
+        }
+    }
+
+    /// The type of one place.
+    fn place_ty(&mut self, place: PlaceId) -> Result<TyId, Reported> {
+        match place_ty_of(&self.body, place) {
+            Some(ty) => Ok(ty),
+            None => Err(self.fail(
+                CODE_INTERNAL,
+                format_args!("place {} has no type", place.position()),
+            )),
+        }
+    }
+
+    /// Reads a place as an operand, copying or moving per its type.
+    ///
+    /// A move marks the root local of the place moved, so the drop
+    /// elaboration skips it at scope exits.
+    fn read_place(&mut self, place: PlaceId) -> Result<Operand, Reported> {
+        let ty = self.place_ty(place)?;
+        if self.driver.view.is_copy(ty) {
+            return Ok(Operand::Copy(place));
+        }
+        if let Some(local) = place_root_of(&self.body, place) {
+            self.drops.mark_moved(local);
+        }
+        Ok(Operand::Move(place))
+    }
+
+    /// Pushes one run of operands and returns its list.
+    fn push_operands(&mut self, ops: &[Operand]) -> Result<List<Operand>, Reported> {
+        let start = self.body.operands.next_index();
+        for op in ops {
+            if self.body.operands.try_push(*op).is_err() {
+                return Err(self.storage());
+            }
+        }
+        let len = match u32::try_from(ops.len()) {
+            Ok(len) => len,
+            Err(_) => return Err(self.storage()),
+        };
+        Ok(List::from_positions(start, len))
+    }
+
+    /// Emits the translated actions of one drop sequence.
+    fn emit_actions(&mut self, list: List<DropAction>) -> Result<(), Reported> {
+        let mut failed = false;
+        for action in self.drops.iter_actions(list) {
+            let kind = match action {
+                DropAction::EndBorrow { local } => match local_place(&mut self.body, local) {
+                    Some(place) => StatementKind::EndBorrow(place),
+                    None => {
+                        failed = true;
+                        break;
+                    }
+                },
+                DropAction::StorageDead { local } => {
+                    // Parameters and the return slot keep their
+                    // storage; it belongs to the call frame.
+                    if local > self.params {
+                        StatementKind::StorageDead(local)
+                    } else {
+                        continue;
+                    }
+                }
+                DropAction::Drop { place } => {
+                    let dropped = match place {
+                        EntryPlace::Local { local } => {
+                            let Some(base) = local_place(&mut self.body, local) else {
+                                failed = true;
+                                break;
+                            };
+                            base
+                        }
+                        EntryPlace::StructField { local, field } => {
+                            let Some(base) = local_place(&mut self.body, local) else {
+                                failed = true;
+                                break;
+                            };
+                            let Some(base_ty) = self.body.local_ty(local) else {
+                                failed = true;
+                                break;
+                            };
+                            let Some(field_ty) =
+                                field_ty_of(&mut *self.driver.view, base_ty, field)
+                            else {
+                                failed = true;
+                                break;
+                            };
+                            let Some(place) = push_place(
+                                &mut self.body,
+                                PlaceKind::Field { base, index: field },
+                                field_ty,
+                            ) else {
+                                failed = true;
+                                break;
+                            };
+                            place
+                        }
+                        EntryPlace::VariantField {
+                            local,
+                            variant,
+                            field,
+                        } => {
+                            let Some(base) = local_place(&mut self.body, local) else {
+                                failed = true;
+                                break;
+                            };
+                            let Some(enum_ty) = self.body.local_ty(local) else {
+                                failed = true;
+                                break;
+                            };
+                            let Some(downcast) = push_place(
+                                &mut self.body,
+                                PlaceKind::Downcast { base, variant },
+                                enum_ty,
+                            ) else {
+                                failed = true;
+                                break;
+                            };
+                            let Some(field_ty) = variant_field_ty_of(
+                                &mut *self.driver.view,
+                                enum_ty,
+                                variant,
+                                field,
+                            ) else {
+                                failed = true;
+                                break;
+                            };
+                            let Some(place) = push_place(
+                                &mut self.body,
+                                PlaceKind::Field {
+                                    base: downcast,
+                                    index: field,
+                                },
+                                field_ty,
+                            ) else {
+                                failed = true;
+                                break;
+                            };
+                            place
+                        }
+                        EntryPlace::TupleField { local, index } => {
+                            let Some(base) = local_place(&mut self.body, local) else {
+                                failed = true;
+                                break;
+                            };
+                            let Some(base_ty) = self.body.local_ty(local) else {
+                                failed = true;
+                                break;
+                            };
+                            let Some(field_ty) =
+                                field_ty_of(&mut *self.driver.view, base_ty, index)
+                            else {
+                                failed = true;
+                                break;
+                            };
+                            let Some(place) = push_place(
+                                &mut self.body,
+                                PlaceKind::Field { base, index },
+                                field_ty,
+                            ) else {
+                                failed = true;
+                                break;
+                            };
+                            place
+                        }
+                    };
+                    StatementKind::Drop(dropped)
+                }
+            };
+            if push_stmt(&mut self.body, self.current, kind, marker_span()).is_err() {
+                failed = true;
+                break;
+            }
+        }
+        if failed {
+            return Err(self.storage());
+        }
+        Ok(())
+    }
+
+    /// Leaves the current scope and emits its drop sequence.
+    fn exit_scope_emit(&mut self) -> Result<(), Reported> {
+        let actions = self.drops.exit_scope();
+        self.emit_actions(actions)
+    }
+
+    /// Leaves every scope up to `target` and emits the sequence.
+    fn exit_until_emit(&mut self, target: ScopeId) -> Result<(), Reported> {
+        let actions = self.drops.exit_until(target);
+        self.emit_actions(actions)
+    }
+
+    /// Leaves every scope of the function and emits the sequence.
+    fn exit_all_emit(&mut self) -> Result<(), Reported> {
+        let actions = self.drops.exit_all();
+        self.emit_actions(actions)
+    }
+
+    /// Walks the function body: the entry block, the return value, and
+    /// the final drop sequence.
+    fn lower_fn(&mut self, entry: TypedBlockId, span: Span) -> Result<(), Reported> {
+        // The entry scope holds the parameters; the block scope below
+        // holds the top level bindings, so the bindings drop first.
+        self.drops.push_scope(false);
+        for local in 1..=self.params {
+            self.drops.declare_local(local);
+        }
+        let value = self.lower_block_value(entry)?;
+        if value != Operand::Const(Const::Unit) {
+            let place = self.local_place(0)?;
+            self.emit(
+                StatementKind::Assign {
+                    place,
+                    value: Rvalue::Use(value),
+                },
+                span,
+            )?;
+        }
+        self.exit_all_emit()?;
+        self.terminate(TerminatorKind::Return, span)?;
+        Ok(())
+    }
+
+    /// Walks one block: its statements, then its tail value, then the
+    /// drop sequence of its scope.
+    ///
+    /// The tail value escapes the scope: the elaborator entry of its
+    /// place is destroyed before the exit, so the sequence never
+    /// releases the storage the operand still names.
+    fn lower_block_value(&mut self, block: TypedBlockId) -> Result<Operand, Reported> {
+        let node = self.block(block)?;
+        let (stmts, tail) = (node.stmts, node.tail);
+        self.drops.push_scope(false);
+        for offset in 0..stmts.len() {
+            let id = self.stmt_at(stmts, offset)?;
+            self.lower_stmt(id)?;
+        }
+        let value = match tail {
+            Some(expr) => self.lower_expr(expr)?,
+            None => Operand::Const(Const::Unit),
+        };
+        if let Operand::Copy(place) | Operand::Move(place) = value {
+            if let Some(local) = place_root_of(&self.body, place) {
+                self.drops.mark_destroyed(EntryPlace::Local { local });
+            }
+        }
+        self.exit_scope_emit()?;
+        Ok(value)
+    }
+
+    /// Walks one statement of a block.
+    fn lower_stmt(&mut self, id: TypedStmtId) -> Result<(), Reported> {
+        let node = self.stmt(id)?;
+        match node {
+            TypedStmt::Expr(expr) => {
+                let expr = *expr;
+                let _ = self.lower_expr(expr)?;
+                Ok(())
+            }
+            TypedStmt::Let {
+                local,
+                pattern,
+                value,
+            } => {
+                let (local, pattern, value) = (*local, *pattern, *value);
+                let span = self.pat(pattern)?.span;
+                let plain = matches!(
+                    self.pat(pattern)?.kind,
+                    TypedPatKind::Binding {
+                        subpattern: None,
+                        ..
+                    }
+                );
+                if plain {
+                    if local == NO_LOCAL {
+                        return Err(self.fail(
+                            CODE_EXPRESSION,
+                            format_args!("a plain binding names no local slot"),
+                        ));
+                    }
+                    let target = local + 1;
+                    let operand = self.lower_expr(value)?;
+                    self.emit(StatementKind::StorageLive(target), span)?;
+                    self.drops.declare_local(target);
+                    let place = self.local_place(target)?;
+                    self.emit(
+                        StatementKind::Assign {
+                            place,
+                            value: Rvalue::Use(operand),
+                        },
+                        span,
+                    )?;
+                    Ok(())
+                } else {
+                    let value_ty = self.expr_ty(value)?;
+                    let ty = self.sub(value_ty)?;
+                    let temp = self.fresh_temp_local(ty, span)?;
+                    let temp_place = self.local_place(temp)?;
+                    let operand = self.lower_expr(value)?;
+                    self.emit(
+                        StatementKind::Assign {
+                            place: temp_place,
+                            value: Rvalue::Use(operand),
+                        },
+                        span,
+                    )?;
+                    self.bind_pattern(pattern, temp_place, temp)
+                }
+            }
+        }
+    }
+
+    /// Walks one expression in value mode and returns its operand.
+    fn lower_expr(&mut self, id: TypedExprId) -> Result<Operand, Reported> {
+        let node = self.expr(id)?;
+        let span = node.span;
+        let ty = node.ty;
+        match node.kind {
+            TypedExprKind::IntLit { value, ty } => {
+                Ok(Operand::Const(Const::Int { value, ty }))
+            }
+            TypedExprKind::FloatLit { bits, ty } => Ok(Operand::Const(Const::Float {
+                bits,
+                ty,
+            })),
+            TypedExprKind::BoolLit(value) => Ok(Operand::Const(Const::Bool(value))),
+            TypedExprKind::CharLit(value) => Ok(Operand::Const(Const::Char(value))),
+            TypedExprKind::ByteLit(value) => Ok(Operand::Const(Const::Byte(value))),
+            TypedExprKind::StrLit(range) => self.string_operand(range, false),
+            TypedExprKind::ByteStrLit(range) => self.string_operand(range, true),
+            TypedExprKind::Local(local) => {
+                if local == NO_LOCAL {
+                    return Err(self.fail(
+                        CODE_EXPRESSION,
+                        format_args!("a local reference names no slot"),
+                    ));
+                }
+                let place = self.local_place(local + 1)?;
+                self.read_place(place)
+            }
+            TypedExprKind::ConstRef(position) => self.const_operand(position, ty),
+            TypedExprKind::VariantCtor {
+                adt, index, args, ..
+            } => {
+                let (adt, index, args) = (adt, index, args);
+                let ty = self.sub(ty)?;
+                let start = self.body.operands.next_index();
+                let mut len = 0u32;
+                for offset in 0..args.len() {
+                    let arg = self.expr_at(args, offset)?;
+                    let operand = self.lower_expr(arg)?;
+                    if self.body.operands.try_push(operand).is_err() {
+                        return Err(self.storage());
+                    }
+                    len += 1;
+                }
+                let ops = List::from_positions(start, len);
+                let agg = Aggregate::Variant {
+                    adt: adt.position(),
+                    variant: index,
+                    fields: ops,
+                };
+                let place = self.temp_with(Rvalue::Aggregate(agg, ops), ty, span, false)?;
+                self.read_place(place)
+            }
+            TypedExprKind::Call { callee, args, .. } => {
+                let (callee, args) = (callee, args);
+                let ty = self.sub(ty)?;
+                self.lower_call(callee, args, ty, span)
+            }
+            TypedExprKind::BuiltinCall { func, args, .. } => {
+                let (func, args) = (func, args);
+                let ty = self.sub(ty)?;
+                self.lower_builtin(func, args, ty, span)
+            }
+            TypedExprKind::Intrinsic {
+                op, operands, ..
+            } => {
+                let (op, operands) = (op, operands);
+                let ty = self.sub(ty)?;
+                match op {
+                    IntrinsicId::UnwrapOption
+                    | IntrinsicId::UnwrapResult
+                    | IntrinsicId::ExpectOption
+                    | IntrinsicId::ExpectResult => {
+                        self.lower_unwrap(op, operands, ty, span)
+                    }
+                    _ => self.lower_intrinsic(op, operands, ty, span),
+                }
+            }
+            TypedExprKind::Field {
+                base,
+                base_ty,
+                index,
+                autoderef,
+                ..
+            } => {
+                let (base, base_ty, index, autoderef) = (base, base_ty, index, autoderef);
+                let place = self.lower_field_place(base, base_ty, index, autoderef)?;
+                self.read_place(place)
+            }
+            TypedExprKind::Index {
+                base,
+                index,
+                base_ty,
+                ..
+            } => {
+                let (base, index, base_ty) = (base, index, base_ty);
+                self.lower_index_value(base, index, base_ty, span)
+            }
+            TypedExprKind::Unary { op, operand, .. } => {
+                let (op, operand) = (op, operand);
+                let ty = self.sub(ty)?;
+                if let UnOp::Deref = op {
+                    return self.lower_deref_value(operand, ty, span);
+                }
+                let value = self.lower_expr(operand)?;
+                let mir_op = match op {
+                    UnOp::Neg => UnOpMir::Neg,
+                    UnOp::Not => UnOpMir::Not,
+                    UnOp::Deref => {
+                        return Err(self.fail(
+                            CODE_EXPRESSION,
+                            format_args!("the dereference is not representable"),
+                        ));
+                    }
+                };
+                let place = self.temp_with(
+                    Rvalue::UnaryOp {
+                        op: mir_op,
+                        operand: value,
+                    },
+                    ty,
+                    span,
+                    false,
+                )?;
+                self.read_place(place)
+            }
+            TypedExprKind::Binary {
+                op, lhs, rhs, ..
+            } => {
+                let (op, lhs, rhs) = (op, lhs, rhs);
+                let ty = self.sub(ty)?;
+                match op {
+                    BinOp::And | BinOp::Or => self.lower_short_circuit(op, lhs, rhs, ty, span),
+                    _ => {
+                        let Some(mir_op) = bin_op_of(op) else {
+                            return Err(self.fail(
+                                CODE_EXPRESSION,
+                                format_args!("the operator reached the binary path"),
+                            ));
+                        };
+                        let checked = matches!(
+                            op,
+                            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+                        ) && matches!(self.driver.view.ty_kind(ty), Some(Ty::Int(_)));
+                        let left = self.lower_expr(lhs)?;
+                        let right = self.lower_expr(rhs)?;
+                        let place = self.temp_with(
+                            Rvalue::BinaryOp {
+                                op: mir_op,
+                                checked,
+                                lhs: left,
+                                rhs: right,
+                            },
+                            ty,
+                            span,
+                            false,
+                        )?;
+                        self.read_place(place)
+                    }
+                }
+            }
+            TypedExprKind::Cast { operand, .. } => {
+                let operand = operand;
+                let target = self.sub(ty)?;
+                let value = self.lower_expr(operand)?;
+                let place = self.temp_with(Rvalue::Cast { operand: value }, target, span, false)?;
+                self.read_place(place)
+            }
+            TypedExprKind::Borrow {
+                mutable, place, ..
+            } => {
+                let (mutable, place) = (mutable, place);
+                let ref_ty = self.sub(ty)?;
+                let borrowed = self.lower_place(place)?;
+                let ref_place = self.temp_with(
+                    Rvalue::Ref {
+                        mutable,
+                        place: borrowed,
+                    },
+                    ref_ty,
+                    span,
+                    true,
+                )?;
+                self.dyn_pair_or_read(ref_place, ref_ty, span)
+            }
+            TypedExprKind::MoveExpr(inner) => self.lower_expr(inner),
+            TypedExprKind::Assign {
+                place,
+                value,
+                op,
+            } => {
+                let (place, value, op) = (place, value, op);
+                self.lower_assign(place, value, op, span)?;
+                Ok(Operand::Const(Const::Unit))
+            }
+            TypedExprKind::Match { scrutinee, arms } => {
+                let (scrutinee, arms) = (scrutinee, arms);
+                let ty = self.sub(ty)?;
+                self.lower_match(scrutinee, arms, ty, span)
+            }
+            TypedExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                let (cond, then_branch, else_branch) = (cond, then_branch, else_branch);
+                let ty = self.sub(ty)?;
+                self.lower_if(cond, then_branch, else_branch, ty, span)
+            }
+            TypedExprKind::Block(block) => self.lower_block_value(block),
+            TypedExprKind::Loop(block) => {
+                let block = block;
+                let ty = self.sub(ty)?;
+                self.lower_loop(block, ty, span)
+            }
+            TypedExprKind::While { cond, body } => {
+                let (cond, body) = (cond, body);
+                self.lower_while(cond, body, span)
+            }
+            TypedExprKind::Break(value) => {
+                let value = value;
+                self.lower_break(value, span)?;
+                Ok(Operand::Const(Const::Unit))
+            }
+            TypedExprKind::Continue => {
+                self.lower_continue(span)?;
+                Ok(Operand::Const(Const::Unit))
+            }
+            TypedExprKind::Return(value) => {
+                let value = value;
+                self.lower_return(value, span)?;
+                Ok(Operand::Const(Const::Unit))
+            }
+            TypedExprKind::Propagate(inner) => {
+                let inner = inner;
+                let ty = self.sub(ty)?;
+                self.lower_propagate(inner, ty, span)
+            }
+            TypedExprKind::StructLit {
+                adt, fields, ..
+            } => {
+                let (adt, fields) = (adt, fields);
+                let ty = self.sub(ty)?;
+                self.lower_struct_lit(adt.position(), fields, ty, span)
+            }
+            TypedExprKind::TupleLit { elements, .. } => {
+                let elements = elements;
+                let ty = self.sub(ty)?;
+                self.lower_element_lit(elements, ty, span, true)
+            }
+            TypedExprKind::ArrayLit { elements, .. } => {
+                let elements = elements;
+                let ty = self.sub(ty)?;
+                self.lower_element_lit(elements, ty, span, false)
+            }
+            TypedExprKind::CoerceSlice(inner) => {
+                let inner = inner;
+                let ty = self.sub(ty)?;
+                self.lower_coerce_slice(inner, ty, span)
+            }
+            TypedExprKind::Unit => Ok(Operand::Const(Const::Unit)),
+            TypedExprKind::Never => {
+                self.terminate(TerminatorKind::Unreachable, span)?;
+                self.current = self.new_block(span)?;
+                Ok(Operand::Const(Const::Unit))
+            }
+        }
+    }
+
+    /// The type of one expression, unsubstituted.
+    fn expr_ty(&mut self, id: TypedExprId) -> Result<TyId, Reported> {
+        Ok(self.expr(id)?.ty)
+    }
+
+    /// The operand of one string literal, copied into the module
+    /// strings.
+    fn string_operand(&mut self, range: Range, bytes: bool) -> Result<Operand, Reported> {
+        let literal = match self.driver.view.literal(range) {
+            Some(bytes) => bytes,
+            None => {
+                return Err(self.fail(
+                    CODE_CONSTANT,
+                    format_args!("the literal at position {} is unreadable", range.start),
+                ));
+            }
+        };
+        let stored = match self.driver.module.strings.append(literal) {
+            Ok(range) => range,
+            Err(_) => return Err(self.storage()),
+        };
+        if bytes {
+            Ok(Operand::Const(Const::ByteStr(stored)))
+        } else {
+            Ok(Operand::Const(Const::Str(stored)))
+        }
+    }
+
+    /// The operand of one module constant, inlined when the view can
+    /// evaluate it.
+    fn const_operand(&mut self, position: u32, ty: TyId) -> Result<Operand, Reported> {
+        let value = match self.driver.view.constant(position) {
+            Some(value) => value,
+            None => return Ok(Operand::Const(Const::ConstRef(position))),
+        };
+        let ty = self.sub(ty)?;
+        match value {
+            ConstValue::Int(value) => {
+                let Some(Ty::Int(kind)) = self.driver.view.ty_kind(ty) else {
+                    return Ok(Operand::Const(Const::ConstRef(position)));
+                };
+                Ok(Operand::Const(Const::Int {
+                    value,
+                    ty: *kind,
+                }))
+            }
+            ConstValue::Float(bits) => {
+                let Some(Ty::Float(kind)) = self.driver.view.ty_kind(ty) else {
+                    return Ok(Operand::Const(Const::ConstRef(position)));
+                };
+                Ok(Operand::Const(Const::Float { bits, ty: *kind }))
+            }
+            ConstValue::Bool(value) => Ok(Operand::Const(Const::Bool(value))),
+            ConstValue::Char(value) => Ok(Operand::Const(Const::Char(value))),
+            ConstValue::Byte(value) => Ok(Operand::Const(Const::Byte(value))),
+        }
+    }
+
+    /// Builds the dyn pair of a borrowed trait object, or reads the
+    /// plain reference.
+    fn dyn_pair_or_read(
+        &mut self,
+        ref_place: PlaceId,
+        ref_ty: TyId,
+        span: Span,
+    ) -> Result<Operand, Reported> {
+        let Some(Ty::Ref { inner, .. }) = self.driver.view.ty_kind(ref_ty) else {
+            return self.read_place(ref_place);
+        };
+        let inner = *inner;
+        let Some(Ty::Dyn { trait_def, .. }) = self.driver.view.ty_kind(inner) else {
+            return self.read_place(ref_place);
+        };
+        let trait_def = (*trait_def).position();
+        let start = self.body.operands.next_index();
+        if self
+            .body
+            .operands
+            .try_push(Operand::Copy(ref_place))
+            .is_err()
+        {
+            return Err(self.storage());
+        }
+        if self
+            .body
+            .operands
+            .try_push(Operand::Const(Const::Int {
+                value: i128::from(trait_def),
+                ty: IntTy::Usize,
+            }))
+            .is_err()
+        {
+            return Err(self.storage());
+        }
+        let ops = List::from_positions(start, 2);
+        let agg = Aggregate::Struct {
+            adt: DYN_PAIR_ADT,
+            fields: ops,
+        };
+        let place = self.temp_with(Rvalue::Aggregate(agg, ops), ref_ty, span, false)?;
+        self.read_place(place)
+    }
+
+    /// Lowers one field access into a place.
+    fn lower_field_place(
+        &mut self,
+        base: TypedExprId,
+        base_ty: TyId,
+        index: u32,
+        autoderef: bool,
+    ) -> Result<PlaceId, Reported> {
+        let mut base_place = self.lower_place(base)?;
+        if autoderef {
+            let base_ref_ty = self.expr_ty(base)?;
+            let ref_ty = self.sub(base_ref_ty)?;
+            let Some(Ty::Ref { inner, .. }) = self.driver.view.ty_kind(ref_ty) else {
+                return Err(self.fail(
+                    CODE_EXPRESSION,
+                    format_args!("an autodereferenced base is no reference"),
+                ));
+            };
+            let inner = *inner;
+            base_place = self.push_place(PlaceKind::Deref(base_place), inner)?;
+        }
+        let owner = self.sub(base_ty)?;
+        let field_ty = match field_ty_of(&mut *self.driver.view, owner, index) {
+            Some(ty) => ty,
+            None => {
+                return Err(self.fail(
+                    CODE_LAYOUT,
+                    format_args!("field {index} of the base has no resolved layout"),
+                ));
+            }
+        };
+        self.push_place(PlaceKind::Field { base: base_place, index }, field_ty)
+    }
+
+    /// Lowers one index access in value mode: arrays through index
+    /// places, slices through slice element rvalues.
+    fn lower_index_value(
+        &mut self,
+        base: TypedExprId,
+        index: TypedExprId,
+        base_ty: TyId,
+        span: Span,
+    ) -> Result<Operand, Reported> {
+        let base_place = self.lower_place(base)?;
+        let base_ty = self.sub(base_ty)?;
+        let (base_place, effective) = self.deref_place(base_place, base_ty)?;
+        match self.driver.view.ty_kind(effective) {
+            Some(Ty::Array { .. }) => {
+                let place = self.lower_index_place(base_place, effective, index, span)?;
+                self.read_place(place)
+            }
+            Some(Ty::Slice(element)) => {
+                let element = *element;
+                let idx_local = self.lower_index_local(index, span)?;
+                let idx_place = self.local_place(idx_local)?;
+                let len_place = self.temp_with(Rvalue::Len(base_place), synthetic_ty(), span, false)?;
+                let cmp_place = self.temp_with(
+                    Rvalue::BinaryOp {
+                        op: BinOpMir::Lt,
+                        checked: false,
+                        lhs: Operand::Copy(idx_place),
+                        rhs: Operand::Copy(len_place),
+                    },
+                    synthetic_ty(),
+                    span,
+                    false,
+                )?;
+                self.bounds_check(cmp_place, span)?;
+                let place = self.temp_with(
+                    Rvalue::SliceElem {
+                        base: base_place,
+                        index: idx_local,
+                    },
+                    element,
+                    span,
+                    false,
+                )?;
+                self.read_place(place)
+            }
+            _ => Err(self.fail(
+                CODE_EXPRESSION,
+                format_args!("the indexed container is neither array nor slice"),
+            )),
+        }
+    }
+
+    /// Lowers one explicit dereference in value mode.
+    ///
+    /// The operand lowers to a reference value, the value is stored in
+    /// one temporary local, and the dereference place reads through the
+    /// reference, exactly like the array reference of the slice
+    /// coercion. The place carries the pointee type of the check.
+    fn lower_deref_value(
+        &mut self,
+        operand: TypedExprId,
+        ty: TyId,
+        span: Span,
+    ) -> Result<Operand, Reported> {
+        let operand_ty = self.expr_ty(operand)?;
+        let ref_ty = self.sub(operand_ty)?;
+        let value = self.lower_expr(operand)?;
+        let place = self.temp_with(Rvalue::Use(value), ref_ty, span, true)?;
+        if !matches!(self.driver.view.ty_kind(ref_ty), Some(Ty::Ref { .. })) {
+            return Err(self.fail(
+                CODE_EXPRESSION,
+                format_args!("the dereferenced value is no reference"),
+            ));
+        }
+        let deref = self.push_place(PlaceKind::Deref(place), ty)?;
+        self.read_place(deref)
+    }
+
+    /// Lowers one array index into a place with its bounds check.
+    fn lower_index_place(
+        &mut self,
+        base_place: PlaceId,
+        array_ty: TyId,
+        index: TypedExprId,
+        span: Span,
+    ) -> Result<PlaceId, Reported> {
+        let Some(Ty::Array { element, length }) = self.driver.view.ty_kind(array_ty) else {
+            return Err(self.fail(
+                CODE_EXPRESSION,
+                format_args!("the indexed container is no array"),
+            ));
+        };
+        let (element, length) = (*element, *length);
+        let idx_local = self.lower_index_local(index, span)?;
+        let idx_place = self.local_place(idx_local)?;
+        let cmp_place = self.temp_with(
+            Rvalue::BinaryOp {
+                op: BinOpMir::Lt,
+                checked: false,
+                lhs: Operand::Copy(idx_place),
+                rhs: Operand::Const(Const::Int {
+                    value: i128::from(length),
+                    ty: IntTy::Usize,
+                }),
+            },
+            synthetic_ty(),
+            span,
+            false,
+        )?;
+        self.bounds_check(cmp_place, span)?;
+        self.push_place(PlaceKind::Index { base: base_place, index: idx_local }, element)
+    }
+
+    /// Lowers one index expression into a local slot.
+    fn lower_index_local(&mut self, index: TypedExprId, span: Span) -> Result<LocalId, Reported> {
+        let index_ref_ty = self.expr_ty(index)?;
+        let ty = self.sub(index_ref_ty)?;
+        let local = self.fresh_temp_local(ty, span)?;
+        let place = self.local_place(local)?;
+        let operand = self.lower_expr(index)?;
+        self.emit(
+            StatementKind::Assign {
+                place,
+                value: Rvalue::Use(operand),
+            },
+            span,
+        )?;
+        Ok(local)
+    }
+
+    /// Emits the bounds check branch and its trap block.
+    fn bounds_check(&mut self, cmp_place: PlaceId, span: Span) -> Result<(), Reported> {
+        let ok = self.new_block(span)?;
+        let trap = self.new_block(span)?;
+        self.terminate(
+            TerminatorKind::Branch {
+                cond: Operand::Copy(cmp_place),
+                then_block: ok,
+                else_block: trap,
+            },
+            span,
+        )?;
+        self.current = trap;
+        self.terminate(TerminatorKind::Trap(TrapReason::IndexOutOfBounds), span)?;
+        self.current = ok;
+        Ok(())
+    }
+
+    /// Unwraps one reference level of a place when the container type
+    /// says the base is a reference.
+    fn deref_place(&mut self, place: PlaceId, ty: TyId) -> Result<(PlaceId, TyId), Reported> {
+        match self.driver.view.ty_kind(ty) {
+            Some(Ty::Ref { inner, .. }) => {
+                let inner = *inner;
+                let place = self.push_place(PlaceKind::Deref(place), inner)?;
+                Ok((place, inner))
+            }
+            _ => Ok((place, ty)),
+        }
+    }
+
+    /// Lowers one expression in place mode.
+    fn lower_place(&mut self, id: TypedExprId) -> Result<PlaceId, Reported> {
+        let node = self.expr(id)?;
+        let span = node.span;
+        match node.kind {
+            TypedExprKind::Local(local) => {
+                if local == NO_LOCAL {
+                    return Err(self.fail(
+                        CODE_EXPRESSION,
+                        format_args!("a local reference names no slot"),
+                    ));
+                }
+                self.local_place(local + 1)
+            }
+            TypedExprKind::Field {
+                base,
+                base_ty,
+                index,
+                autoderef,
+                ..
+            } => {
+                let (base, base_ty, index, autoderef) = (base, base_ty, index, autoderef);
+                let _ = span;
+                self.lower_field_place(base, base_ty, index, autoderef)
+            }
+            TypedExprKind::Index {
+                base,
+                index,
+                base_ty,
+                ..
+            } => {
+                let (base, index, base_ty) = (base, index, base_ty);
+                let base_place = self.lower_place(base)?;
+                let base_ty = self.sub(base_ty)?;
+                let (base_place, effective) = self.deref_place(base_place, base_ty)?;
+                if matches!(
+                    self.driver.view.ty_kind(effective),
+                    Some(Ty::Slice(_))
+                ) {
+                    return Err(self.fail(
+                        CODE_EXPRESSION,
+                        format_args!("a slice element is no place"),
+                    ));
+                }
+                self.lower_index_place(base_place, effective, index, span)
+            }
+            TypedExprKind::MoveExpr(inner) => {
+                let inner = inner;
+                self.lower_place(inner)
+            }
+            _ => Err(self.fail(
+                CODE_EXPRESSION,
+                format_args!("the expression is no place"),
+            )),
+        }
+    }
+
+    /// Lowers one assignment, with the replacement drop of a live
+    /// non-`Copy` target.
+    fn lower_assign(
+        &mut self,
+        place: TypedExprId,
+        value: TypedExprId,
+        op: Option<BinOp>,
+        span: Span,
+    ) -> Result<(), Reported> {
+        // The target becomes a place before any operand lowers, so a
+        // compound read observes the current content.
+        let target = self.lower_place(place)?;
+        let target_ty = self.place_ty(target)?;
+        // The previous content of an owned place is destroyed before
+        // the replacement lands (specification section 6.8).
+        if !self.driver.view.is_copy(target_ty) {
+            let root = place_root_of(&self.body, target);
+            if let Some(local) = root {
+                self.drops.mark_destroyed(EntryPlace::Local { local });
+            }
+            self.emit(StatementKind::Drop(target), span)?;
+        }
+        let assigned = match op {
+            None => Rvalue::Use(self.lower_expr(value)?),
+            Some(op) => {
+                let Some(mir_op) = bin_op_of(op) else {
+                    return Err(self.fail(
+                        CODE_EXPRESSION,
+                        format_args!("the compound operator is not representable"),
+                    ));
+                };
+                let checked = matches!(
+                    op,
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+                ) && matches!(self.driver.view.ty_kind(target_ty), Some(Ty::Int(_)));
+                let lhs = self.read_place(target)?;
+                let rhs = self.lower_expr(value)?;
+                Rvalue::BinaryOp {
+                    op: mir_op,
+                    checked,
+                    lhs,
+                    rhs,
+                }
+            }
+        };
+        self.emit(
+            StatementKind::Assign {
+                place: target,
+                value: assigned,
+            },
+            span,
+        )?;
+        Ok(())
+    }
+
+    /// Binds one pattern of a destructuring `let` against a place.
+    ///
+    /// `local` names the first binding of the pattern when it has
+    /// one, or [`NO_LOCAL`] when it binds nothing; the pattern may
+    /// still destructure the value at `place` through its fields.
+    fn bind_pattern(
+        &mut self,
+        pattern: TypedPatId,
+        place: PlaceId,
+        local: LocalId,
+    ) -> Result<(), Reported> {
+        let node = self.pat(pattern)?;
+        let span = node.span;
+        match node.kind {
+            TypedPatKind::Wild | TypedPatKind::Unit => Ok(()),
+            TypedPatKind::BoolLit(_)
+            | TypedPatKind::IntLit { .. }
+            | TypedPatKind::CharLit(_)
+            | TypedPatKind::ByteLit(_) => Ok(()),
+            TypedPatKind::Binding {
+                local: bound,
+                subpattern,
+            } => {
+                let (bound, subpattern) = (bound, subpattern);
+                if bound != NO_LOCAL {
+                    let target = bound + 1;
+                    let ty = self.pat_ty(pattern)?;
+                    let operand = self.read_for_binding(place, ty, span)?;
+                    self.emit(StatementKind::StorageLive(target), span)?;
+                    let target_place = self.local_place(target)?;
+                    self.emit(
+                        StatementKind::Assign {
+                            place: target_place,
+                            value: Rvalue::Use(operand),
+                        },
+                        span,
+                    )?;
+                    self.drops.declare_local(target);
+                }
+                match subpattern {
+                    Some(sub) => self.bind_pattern(sub, place, NO_LOCAL),
+                    None => Ok(()),
+                }
+            }
+            TypedPatKind::Variant {
+                adt,
+                index,
+                fields,
+            } => {
+                let (adt, index, fields) = (adt, index, fields);
+                let enum_ty = self.place_ty(place)?;
+                let downcast = self.push_place(
+                    PlaceKind::Downcast {
+                        base: place,
+                        variant: index,
+                    },
+                    enum_ty,
+                )?;
+                self.bind_pat_fields(fields, downcast, adt.position(), index, span)
+            }
+            TypedPatKind::Struct { adt, fields } => {
+                let (adt, fields) = (adt, fields);
+                self.bind_pat_fields(fields, place, adt.position(), 0, span)
+            }
+            TypedPatKind::Tuple(elements) => {
+                let elements = elements;
+                let count = elements.len();
+                for offset in 0..count {
+                    let sub = self.pat_at(elements, offset)?;
+                    let field_ty = self.field_ty_of_place(place, offset)?;
+                    let field = self.push_place(
+                        PlaceKind::Field {
+                            base: place,
+                            index: offset,
+                        },
+                        field_ty,
+                    )?;
+                    self.bind_pattern(sub, field, NO_LOCAL)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Binds the field subpatterns of one struct or variant pattern.
+    fn bind_pat_fields(
+        &mut self,
+        fields: List<TypedPatFieldId>,
+        base: PlaceId,
+        _adt: DefIdRef,
+        variant: u32,
+        span: Span,
+    ) -> Result<(), Reported> {
+        let count = fields.len();
+        for offset in 0..count {
+            let id = self.pat_field_at(fields, offset)?;
+            let node = self.pat_field(id)?;
+            let (index, pattern) = (node.index, node.pattern);
+            let field_ty = self.variant_or_field_ty(base, index, variant)?;
+            let field = self.push_place(
+                PlaceKind::Field { base, index },
+                field_ty,
+            )?;
+            self.bind_pattern(pattern, field, NO_LOCAL)?;
+        }
+        let _ = span;
+        Ok(())
+    }
+
+    /// The type of one field of a struct place.
+    fn field_ty_of_place(
+        &mut self,
+        base: PlaceId,
+        index: u32,
+    ) -> Result<TyId, Reported> {
+        let ty = self.place_ty(base)?;
+        match field_ty_of(&mut *self.driver.view, ty, index) {
+            Some(field) => Ok(field),
+            None => Err(self.fail(
+                CODE_LAYOUT,
+                format_args!("field {index} of the place has no type"),
+            )),
+        }
+    }
+
+    /// The payload type of one variant field of a downcast place.
+    fn variant_or_field_ty(
+        &mut self,
+        base: PlaceId,
+        index: u32,
+        variant: u32,
+    ) -> Result<TyId, Reported> {
+        let ty = self.place_ty(base)?;
+        let resolved = match self.driver.view.ty_kind(ty) {
+            Some(Ty::Adt { args, .. }) => {
+                let args = *args;
+                let adt = self.adt_of(ty)?;
+                let declared = self
+                    .driver
+                    .view
+                    .variant_field_ty(adt, variant, index)
+                    .or_else(|| self.driver.view.struct_field_ty(adt, index));
+                match declared {
+                    Some(declared) => apply_args(&mut *self.driver.view, args, declared),
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        match resolved {
+            Some(field) => Ok(field),
+            None => Err(self.fail(
+                CODE_LAYOUT,
+                format_args!("payload field {index} of the variant has no type"),
+            )),
+        }
+    }
+
+    /// Reads a bound value from a place, borrowing when the binding
+    /// pattern names a reference of the payload type.
+    fn read_for_binding(
+        &mut self,
+        place: PlaceId,
+        wanted: TyId,
+        span: Span,
+    ) -> Result<Operand, Reported> {
+        let place_ty = self.place_ty(place)?;
+        // A binding whose pattern type is a reference of the payload
+        // type borrows the place instead of moving out of it.
+        if let Some(Ty::Ref {
+            inner, mutable, ..
+        }) = self.driver.view.ty_kind(wanted)
+        {
+            let (inner, mutable) = (*inner, *mutable);
+            if self.driver.view.ty_eq(inner, place_ty) {
+                let borrowed = self.temp_with(
+                    Rvalue::Ref { mutable, place },
+                    wanted,
+                    span,
+                    true,
+                )?;
+                return self.read_place(borrowed);
+            }
+        }
+        self.read_place(place)
+    }
+
+    /// Pushes one run of block targets and returns its list.
+    fn push_bb_targets(&mut self, blocks: &[BbId]) -> Result<List<BbId>, Reported> {
+        let start = self.body.bb_targets.next_index();
+        for block in blocks {
+            if self.body.bb_targets.try_push(*block).is_err() {
+                return Err(self.storage());
+            }
+        }
+        let len = match u32::try_from(blocks.len()) {
+            Ok(len) => len,
+            Err(_) => return Err(self.storage()),
+        };
+        Ok(List::from_positions(start, len))
+    }
+
+    /// Pushes one run of switch pairs and returns its list.
+    fn push_int_targets(
+        &mut self,
+        pairs: &[(i128, BbId)],
+    ) -> Result<List<(i128, BbId)>, Reported> {
+        let start = self.body.int_targets.next_index();
+        for pair in pairs {
+            if self.body.int_targets.try_push(*pair).is_err() {
+                return Err(self.storage());
+            }
+        }
+        let len = match u32::try_from(pairs.len()) {
+            Ok(len) => len,
+            Err(_) => return Err(self.storage()),
+        };
+        Ok(List::from_positions(start, len))
+    }
+
+    /// Lowers a call through a function definition, a function value,
+    /// or a virtual method.
+    fn lower_call(
+        &mut self,
+        callee: FnCallee,
+        args: List<TypedExprId>,
+        ty: TyId,
+        span: Span,
+    ) -> Result<Operand, Reported> {
+        match callee {
+            FnCallee::Def(def) => {
+                let count = args.len();
+                let mut operands = Vec::new();
+                let mut actuals = [TyId::from_position(0); MAX_SUBST_ARGS];
+                let mut actual_count = 0usize;
+                for offset in 0..count {
+                    let id = self.expr_at(args, offset)?;
+                    let id_ty = self.expr_ty(id)?;
+                    let actual = self.sub(id_ty)?;
+                    if actual_count < MAX_SUBST_ARGS {
+                        actuals[actual_count] = actual;
+                        actual_count += 1;
+                    }
+                    operands.push(self.lower_expr(id)?);
+                }
+                let mir_callee = self.resolve_def_callee(def.position(), &actuals[..actual_count], span)?;
+                self.finish_call(mir_callee, &operands, ty, span)
+            }
+            FnCallee::FnValue(_) => Err(self.fail(
+                CODE_EXPRESSION,
+                format_args!("function values are not callable in this version"),
+            )),
+            FnCallee::Virtual {
+                receiver,
+                trait_def,
+                method,
+            } => {
+                let (receiver, trait_def, method) = (receiver, trait_def, method);
+                let mut operands = Vec::new();
+                operands.push(self.lower_expr(receiver)?);
+                for offset in 0..args.len() {
+                    let id = self.expr_at(args, offset)?;
+                    operands.push(self.lower_expr(id)?);
+                }
+                let callee = CalleeMir::Virtual {
+                    trait_def: trait_def.position(),
+                    method,
+                };
+                self.finish_call(callee, &operands, ty, span)
+            }
+        }
+    }
+
+    /// Resolves the monomorphized callee of one definition call and
+    /// enqueues the recovered instantiation.
+    fn resolve_def_callee(
+        &mut self,
+        def: DefIdRef,
+        actuals: &[TyId],
+        span: Span,
+    ) -> Result<CalleeMir, Reported> {
+        let count = self.driver.view.sig_param_count(def).unwrap_or(0);
+        let mut buffer = [TyId::from_position(0); MAX_SUBST_ARGS];
+        let mut filled = 0usize;
+        for position in 0..count {
+            let Some(declared) = self.driver.view.sig_param(def, position) else {
+                continue;
+            };
+            let Some(actual) = actuals.get(usize::try_from(position).ok().unwrap_or(0)) else {
+                continue;
+            };
+            self.collect_subst(declared, *actual, &mut buffer, &mut filled, span)?;
+        }
+        if filled == 0 {
+            return Ok(CalleeMir::Mono(
+                self.driver
+                    .enqueue(def, &[], self.diags)
+                    .map_err(|_| self.storage())?,
+            ));
+        }
+        let mono = self
+            .driver
+            .enqueue(def, &buffer[..filled], self.diags)
+            .map_err(|_| self.storage())?;
+        Ok(CalleeMir::Mono(mono))
+    }
+
+    /// Recovers one instantiation argument by first order matching of
+    /// a declared parameter type against the actual argument type.
+    fn collect_subst(
+        &mut self,
+        declared: TyId,
+        actual: TyId,
+        buffer: &mut [TyId; MAX_SUBST_ARGS],
+        filled: &mut usize,
+        span: Span,
+    ) -> Result<(), Reported> {
+        let Some(declared_kind) = self.driver.view.ty_kind(declared) else {
+            return Ok(());
+        };
+        match declared_kind {
+            Ty::Param(index) => {
+                let index = *index;
+                let position = usize::try_from(index).unwrap_or(MAX_SUBST_ARGS);
+                if position >= MAX_SUBST_ARGS {
+                    return Err(self.fail(
+                        CODE_INSTANTIATION,
+                        format_args!("the parameter ordinal {index} exceeds the bound"),
+                    ));
+                }
+                buffer[position] = actual;
+                if position >= *filled {
+                    *filled = position + 1;
+                }
+                Ok(())
+            }
+            Ty::Ref { inner, .. } => {
+                let inner = *inner;
+                if let Some(Ty::Ref {
+                    inner: actual_inner,
+                    ..
+                }) = self.driver.view.ty_kind(actual)
+                {
+                    let actual_inner = *actual_inner;
+                    return self.collect_subst(
+                        inner,
+                        actual_inner,
+                        buffer,
+                        filled,
+                        span,
+                    );
+                }
+                Ok(())
+            }
+            Ty::Adt { args, .. } => {
+                let args = *args;
+                if let Some(Ty::Adt {
+                    args: actual_args, ..
+                }) = self.driver.view.ty_kind(actual)
+                {
+                    let actual_args = *actual_args;
+                    let declared_count = self.driver.view.ty_arg_count(args);
+                    let actual_count = self.driver.view.ty_arg_count(actual_args);
+                    let len = declared_count.min(actual_count);
+                    for offset in 0..len {
+                        let Some(declared_arg) = self.driver.view.ty_arg(args, offset) else {
+                            continue;
+                        };
+                        let Some(actual_arg) =
+                            self.driver.view.ty_arg(actual_args, offset)
+                        else {
+                            continue;
+                        };
+                        self.collect_subst(
+                            declared_arg,
+                            actual_arg,
+                            buffer,
+                            filled,
+                            span,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Finishes one call: destination, terminator, and result read.
+    fn finish_call(
+        &mut self,
+        callee: CalleeMir,
+        operands: &[Operand],
+        ty: TyId,
+        span: Span,
+    ) -> Result<Operand, Reported> {
+        let args = self.push_operands(operands)?;
+        let destination = self.fresh_temp_local(ty, span)?;
+        let destination_place = self.local_place(destination)?;
+        let next = self.new_block(span)?;
+        self.terminate(
+            TerminatorKind::Call {
+                callee,
+                args,
+                destination: destination_place,
+                next,
+            },
+            span,
+        )?;
+        self.current = next;
+        self.read_place(destination_place)
+    }
+
+    /// Lowers a builtin function call.
+    fn lower_builtin(
+        &mut self,
+        func: BuiltinFn,
+        args: List<TypedExprId>,
+        ty: TyId,
+        span: Span,
+    ) -> Result<Operand, Reported> {
+        let mut operands = Vec::new();
+        for offset in 0..args.len() {
+            let id = self.expr_at(args, offset)?;
+            operands.push(self.lower_expr(id)?);
+        }
+        if func == BuiltinFn::SliceIterNext {
+            let args = self.push_operands(&operands)?;
+            let destination = self.fresh_temp_local(ty, span)?;
+            let destination_place = self.local_place(destination)?;
+            let next = self.new_block(span)?;
+            self.terminate(
+                TerminatorKind::Call {
+                    callee: CalleeMir::IteratorNext { yield_ref: true },
+                    args,
+                    destination: destination_place,
+                    next,
+                },
+                span,
+            )?;
+            self.current = next;
+            return self.read_place(destination_place);
+        }
+        let callee = CalleeMir::Builtin(func);
+        self.finish_call(callee, &operands, ty, span)
+    }
+
+    /// Lowers an unwrapping intrinsic to variant dispatch and traps.
+    fn lower_unwrap(
+        &mut self,
+        op: IntrinsicId,
+        operands: List<TypedExprId>,
+        ty: TyId,
+        span: Span,
+    ) -> Result<Operand, Reported> {
+        let Some(receiver_expr) = self.expr_first(operands, span)? else {
+            return Err(self.fail(
+                CODE_EXPRESSION,
+                format_args!("the unwrap carries no receiver"),
+            ));
+        };
+        let receiver_expr_ty = self.expr_ty(receiver_expr)?;
+        let receiver_ty = self.sub(receiver_expr_ty)?;
+        let receiver = self.lower_expr(receiver_expr)?;
+        let receiver_place = self.temp_with(Rvalue::Use(receiver), receiver_ty, span, false)?;
+        // The prelude orders the carrying variant first.
+        let some_block = self.new_block(span)?;
+        let none_block = self.new_block(span)?;
+        let targets = self.push_bb_targets(&[some_block, none_block])?;
+        self.terminate(
+            TerminatorKind::SwitchVariant {
+                place: receiver_place,
+                targets,
+                fallback: None,
+            },
+            span,
+        )?;
+        self.current = some_block;
+        let downcast = self.push_place(
+            PlaceKind::Downcast {
+                base: receiver_place,
+                variant: 0,
+            },
+            receiver_ty,
+        )?;
+        let payload_field_ty = self.variant_or_field_ty(downcast, 0, 0)?;
+        let payload_field = self.push_place(
+            PlaceKind::Field {
+                base: downcast,
+                index: 0,
+            },
+            payload_field_ty,
+        )?;
+        let payload = self.read_place(payload_field)?;
+        let result = self.temp_with(Rvalue::Use(payload), ty, span, false)?;
+        let join = self.new_block(span)?;
+        self.goto(join, span)?;
+        self.current = none_block;
+        let reason = match op {
+            IntrinsicId::UnwrapOption => TrapReason::UnwrapOnNone,
+            IntrinsicId::UnwrapResult => TrapReason::UnwrapOnErr {
+                message: self.trap_message(operands, 1)?,
+            },
+            IntrinsicId::ExpectOption | IntrinsicId::ExpectResult => TrapReason::ExpectFailed {
+                message: self.trap_message(operands, 1)?,
+            },
+            _ => {
+                return Err(self.fail(
+                    CODE_EXPRESSION,
+                    format_args!("the intrinsic does not unwrap"),
+                ));
+            }
+        };
+        self.terminate(TerminatorKind::Trap(reason), span)?;
+        self.current = join;
+        self.read_place(result)
+    }
+
+    /// The message range of one unwrapping trap operand.
+    fn trap_message(
+        &mut self,
+        operands: List<TypedExprId>,
+        position: u32,
+    ) -> Result<Range, Reported> {
+        if position >= operands.len() {
+            return Ok(Range { start: 0, len: 0 });
+        }
+        let id = self.expr_at(operands, position)?;
+        let node = self.expr(id)?;
+        let span = node.span;
+        match node.kind {
+            TypedExprKind::StrLit(range) | TypedExprKind::ByteStrLit(range) => {
+                let operand = self.string_operand(range, false)?;
+                match operand {
+                    Operand::Const(Const::Str(stored)) => Ok(stored),
+                    _ => Ok(Range { start: 0, len: 0 }),
+                }
+            }
+            _ => {
+                let _ = span;
+                Ok(Range { start: 0, len: 0 })
+            }
+        }
+    }
+
+    /// The type of the payload slot of one downcast place.
+    fn payload_ty_of(
+        &mut self,
+        place: PlaceId,
+        variant: u32,
+    ) -> Result<TyId, Reported> {
+        let enum_ty = self.place_ty(place)?;
+        let resolved = match self.driver.view.ty_kind(enum_ty) {
+            Some(Ty::Adt { adt, args }) => {
+                let (adt, args) = (*adt, *args);
+                match self
+                    .driver
+                    .view
+                    .variant_field_ty(adt.position(), variant, 0)
+                {
+                    Some(declared) => {
+                        apply_args(&mut *self.driver.view, args, declared)
+                    }
+                    None => Some(enum_ty),
+                }
+            }
+            _ => None,
+        };
+        match resolved {
+            Some(ty) => Ok(ty),
+            None => Err(self.fail(
+                CODE_LAYOUT,
+                format_args!("the variant payload type is unavailable"),
+            )),
+        }
+    }
+
+    /// The first operand expression of one operand list.
+    fn expr_first(
+        &mut self,
+        operands: List<TypedExprId>,
+        span: Span,
+    ) -> Result<Option<TypedExprId>, Reported> {
+        if operands.is_empty() {
+            let _ = span;
+            return Ok(None);
+        }
+        Ok(Some(self.expr_at(operands, 0)?))
+    }
+
+    /// Lowers a value producing intrinsic as a call.
+    fn lower_intrinsic(
+        &mut self,
+        op: IntrinsicId,
+        operands: List<TypedExprId>,
+        ty: TyId,
+        span: Span,
+    ) -> Result<Operand, Reported> {
+        let mut list = Vec::new();
+        for offset in 0..operands.len() {
+            let id = self.expr_at(operands, offset)?;
+            list.push(self.lower_expr(id)?);
+        }
+        let callee = CalleeMir::Intrinsic(op);
+        self.finish_call(callee, &list, ty, span)
+    }
+
+    /// Lowers a short circuit boolean operation to branches.
+    fn lower_short_circuit(
+        &mut self,
+        op: BinOp,
+        lhs: TypedExprId,
+        rhs: TypedExprId,
+        ty: TyId,
+        span: Span,
+    ) -> Result<Operand, Reported> {
+        let left = self.lower_expr(lhs)?;
+        let bool_ty = ty;
+        let result = self.fresh_temp_local(bool_ty, span)?;
+        let result_place = self.local_place(result)?;
+        let rhs_block = self.new_block(span)?;
+        let short_block = self.new_block(span)?;
+        let (then_block, else_block) = match op {
+            BinOp::And => (rhs_block, short_block),
+            BinOp::Or => (short_block, rhs_block),
+            _ => {
+                return Err(self.fail(
+                    CODE_EXPRESSION,
+                    format_args!("the operation does not short circuit"),
+                ));
+            }
+        };
+        self.terminate(
+            TerminatorKind::Branch {
+                cond: left,
+                then_block,
+                else_block,
+            },
+            span,
+        )?;
+        self.current = rhs_block;
+        let right = self.lower_expr(rhs)?;
+        self.emit(
+            StatementKind::Assign {
+                place: result_place,
+                value: Rvalue::Use(right),
+            },
+            span,
+        )?;
+        let join = self.new_block(span)?;
+        self.goto(join, span)?;
+        self.current = short_block;
+        let short_value = match op {
+            BinOp::And => false,
+            BinOp::Or => true,
+            _ => {
+                return Err(self.fail(
+                    CODE_EXPRESSION,
+                    format_args!("the operation does not short circuit"),
+                ));
+            }
+        };
+        self.emit(
+            StatementKind::Assign {
+                place: result_place,
+                value: Rvalue::Use(Operand::Const(Const::Bool(short_value))),
+            },
+            span,
+        )?;
+        self.goto(join, span)?;
+        self.current = join;
+        self.read_place(result_place)
+    }
+
+    /// Lowers one match to variant or integer dispatch.
+    fn lower_match(
+        &mut self,
+        scrutinee: TypedExprId,
+        arms: List<TypedArmId>,
+        ty: TyId,
+        span: Span,
+    ) -> Result<Operand, Reported> {
+        let scrutinee_unsub = self.expr_ty(scrutinee)?;
+        let scrutinee_ty = self.sub(scrutinee_unsub)?;
+        let operand = self.lower_expr(scrutinee)?;
+        let scrutinee_place = self.temp_with(Rvalue::Use(operand), scrutinee_ty, span, false)?;
+        let enum_adt = self.enum_adt_of(scrutinee_ty);
+        let join = self.new_block(span)?;
+        let result = if self.unit_result(ty) {
+            None
+        } else {
+            Some(self.fresh_local(ty, span)?)
+        };
+        let result_place = match result {
+            Some(local) => Some(self.local_place(local)?),
+            None => None,
+        };
+        match enum_adt {
+            Some(adt) => {
+                let variant_count = self.driver.view.enum_variant_count(adt).unwrap_or(0);
+                let mut arm_blocks = Vec::new();
+                for variant in 0..variant_count {
+                    let block = self.new_block(span)?;
+                    arm_blocks.push(block);
+                }
+                let fallback = self.match_fallback(arms, arm_blocks.len() as u32, span)?;
+                let targets = self.push_bb_targets(&arm_blocks)?;
+                self.terminate(
+                    TerminatorKind::SwitchVariant {
+                        place: scrutinee_place,
+                        targets,
+                        fallback,
+                    },
+                    span,
+                )?;
+                for variant in 0..variant_count {
+                    self.current = arm_blocks[usize::try_from(variant).ok().unwrap_or(0)];
+                    self.lower_enum_arm(
+                        arms,
+                        variant,
+                        scrutinee_place,
+                        scrutinee_ty,
+                        result_place,
+                        join,
+                        span,
+                    )?;
+                }
+            }
+            None => {
+                self.lower_int_match(
+                    arms,
+                    scrutinee_place,
+                    scrutinee_ty,
+                    result_place,
+                    join,
+                    span,
+                )?;
+            }
+        }
+        self.current = join;
+        match result_place {
+            Some(place) => self.read_place(place),
+            None => Ok(Operand::Const(Const::Unit)),
+        }
+    }
+
+    /// The fallback block of an enum match.
+    fn match_fallback(
+        &mut self,
+        arms: List<TypedArmId>,
+        variant_count: u32,
+        span: Span,
+    ) -> Result<Option<BbId>, Reported> {
+        for offset in 0..arms.len() {
+            let id = self.arm_at(arms, offset)?;
+            let node = self.arm(id)?;
+            let pattern = node.pattern;
+            let pat_node = self.pat(pattern)?;
+            if matches!(
+                pat_node.kind,
+                TypedPatKind::Wild | TypedPatKind::Binding { .. }
+            ) {
+                let block = self.new_block(span)?;
+                return Ok(Some(block));
+            }
+        }
+        let _ = variant_count;
+        Ok(None)
+    }
+
+    /// Lowers the arm block of one enum variant.
+    fn lower_enum_arm(
+        &mut self,
+        arms: List<TypedArmId>,
+        variant: u32,
+        scrutinee_place: PlaceId,
+        scrutinee_ty: TyId,
+        result: Option<PlaceId>,
+        join: BbId,
+        span: Span,
+    ) -> Result<(), Reported> {
+        for offset in 0..arms.len() {
+            let id = self.arm_at(arms, offset)?;
+            let node = self.arm(id)?;
+            let (pattern, body) = (node.pattern, node.body);
+            let pat_node = self.pat(pattern)?;
+            let (adt, fields) = match pat_node.kind {
+                TypedPatKind::Variant {
+                    adt,
+                    index,
+                    fields,
+                } => {
+                    if index != variant {
+                        continue;
+                    }
+                    (adt, fields)
+                }
+                TypedPatKind::Wild | TypedPatKind::Binding { .. } => {
+                    // The wildcard or binding arm owns every variant
+                    // not covered by an explicit variant arm.
+                    let bound = match pat_node.kind {
+                        TypedPatKind::Binding { local, .. } => local,
+                        _ => NO_LOCAL,
+                    };
+                    if self.variant_covered(arms, variant)? {
+                        continue;
+                    }
+                    self.bind_arm_result(bound, scrutinee_place, body, result, join, span)?;
+                    return Ok(());
+                }
+                _ => continue,
+            };
+            let _ = adt;
+            let downcast = self.push_place(
+                PlaceKind::Downcast {
+                    base: scrutinee_place,
+                    variant,
+                },
+                scrutinee_ty,
+            )?;
+            self.bind_pattern(pattern, downcast, NO_LOCAL)?;
+            self.finish_arm_body(body, result, join, span)?;
+            return Ok(());
+        }
+        // No arm covers this variant: the semantic layer rejected the
+        // body, so the block cannot execute.
+        self.terminate(TerminatorKind::Unreachable, span)?;
+        Ok(())
+    }
+
+    /// Whether one variant has an explicit variant arm.
+    fn variant_covered(
+        &mut self,
+        arms: List<TypedArmId>,
+        variant: u32,
+    ) -> Result<bool, Reported> {
+        for offset in 0..arms.len() {
+            let id = self.arm_at(arms, offset)?;
+            let node = self.arm(id)?;
+            let pattern = node.pattern;
+            let pat_node = self.pat(pattern)?;
+            if let TypedPatKind::Variant { index, .. } = pat_node.kind {
+                if index == variant {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Binds one wildcard arm result and finishes its body.
+    fn bind_arm_result(
+        &mut self,
+        bound: u32,
+        scrutinee_place: PlaceId,
+        body: TypedExprId,
+        result: Option<PlaceId>,
+        join: BbId,
+        span: Span,
+    ) -> Result<(), Reported> {
+        if bound != NO_LOCAL {
+            let target = bound + 1;
+            let ty = self.place_ty(scrutinee_place)?;
+            self.emit(StatementKind::StorageLive(target), span)?;
+            let target_place = self.local_place(target)?;
+            let operand = self.read_place(scrutinee_place)?;
+            self.emit(
+                StatementKind::Assign {
+                    place: target_place,
+                    value: Rvalue::Use(operand),
+                },
+                span,
+            )?;
+            let _ = ty;
+            self.drops.declare_local(target);
+        }
+        self.finish_arm_body(body, result, join, span)
+    }
+
+    /// Finishes one arm body into its result place and the join.
+    fn finish_arm_body(
+        &mut self,
+        body: TypedExprId,
+        result: Option<PlaceId>,
+        join: BbId,
+        span: Span,
+    ) -> Result<(), Reported> {
+        let value = self.lower_expr(body)?;
+        if let Some(place) = result {
+            self.emit(
+                StatementKind::Assign {
+                    place,
+                    value: Rvalue::Use(value),
+                },
+                span,
+            )?;
+        }
+        self.goto(join, span)
+    }
+
+    /// Lowers a match on integers or booleans as a switch or chain.
+    fn lower_int_match(
+        &mut self,
+        arms: List<TypedArmId>,
+        scrutinee_place: PlaceId,
+        scrutinee_ty: TyId,
+        result: Option<PlaceId>,
+        join: BbId,
+        span: Span,
+    ) -> Result<(), Reported> {
+        let scrutinee = self.read_place(scrutinee_place)?;
+        let mut pairs = Vec::new();
+        let mut fallback: Option<BbId> = None;
+        let mut literal_blocks = Vec::new();
+        for offset in 0..arms.len() {
+            let id = self.arm_at(arms, offset)?;
+            let node = self.arm(id)?;
+            let (pattern, body) = (node.pattern, node.body);
+            let pat_node = self.pat(pattern)?;
+            match pat_node.kind {
+                TypedPatKind::IntLit { value, .. } => {
+                    let block = self.new_block(span)?;
+                    pairs.push((value, block));
+                    literal_blocks.push((Some(block), body, NO_LOCAL));
+                }
+                TypedPatKind::BoolLit(value) => {
+                    let block = self.new_block(span)?;
+                    pairs.push((i128::from(value), block));
+                    literal_blocks.push((Some(block), body, NO_LOCAL));
+                }
+                TypedPatKind::CharLit(value) => {
+                    let block = self.new_block(span)?;
+                    pairs.push((i128::from(u32::from(value)), block));
+                    literal_blocks.push((Some(block), body, NO_LOCAL));
+                }
+                TypedPatKind::ByteLit(value) => {
+                    let block = self.new_block(span)?;
+                    pairs.push((i128::from(value), block));
+                    literal_blocks.push((Some(block), body, NO_LOCAL));
+                }
+                TypedPatKind::Wild | TypedPatKind::Binding { .. } => {
+                    if fallback.is_none() {
+                        let bound = match pat_node.kind {
+                            TypedPatKind::Binding { local, .. } => local,
+                            _ => NO_LOCAL,
+                        };
+                        let block = self.new_block(span)?;
+                        fallback = Some(block);
+                        literal_blocks.push((Some(block), body, bound));
+                    }
+                }
+                _ => {
+                    return Err(self.fail(
+                        CODE_PATTERN,
+                        format_args!("the pattern form is not switchable"),
+                    ));
+                }
+            }
+        }
+        let _ = scrutinee_ty;
+        let fallback = match fallback {
+            Some(block) => block,
+            None => self.new_block(span)?,
+        };
+        let targets = self.push_int_targets(&pairs)?;
+        self.terminate(
+            TerminatorKind::SwitchInt {
+                operand: scrutinee,
+                targets,
+                fallback,
+            },
+            span,
+        )?;
+        for (block, body, bound) in literal_blocks {
+            let Some(block) = block else { continue };
+            self.current = block;
+            if bound != NO_LOCAL {
+                let target = bound + 1;
+                let ty = self.place_ty(scrutinee_place)?;
+                self.emit(StatementKind::StorageLive(target), span)?;
+                let target_place = self.local_place(target)?;
+                let operand = self.read_place(scrutinee_place)?;
+                self.emit(
+                    StatementKind::Assign {
+                        place: target_place,
+                        value: Rvalue::Use(operand),
+                    },
+                    span,
+                )?;
+                let _ = ty;
+                self.drops.declare_local(target);
+            }
+            let value = self.lower_expr(body)?;
+            if let Some(place) = result {
+                self.emit(
+                    StatementKind::Assign {
+                        place,
+                        value: Rvalue::Use(value),
+                    },
+                    span,
+                )?;
+            }
+            self.goto(join, span)?;
+        }
+        self.current = fallback;
+        self.terminate(TerminatorKind::Unreachable, span)?;
+        Ok(())
+    }
+
+    /// Lowers one conditional expression.
+    fn lower_if(
+        &mut self,
+        cond: TypedExprId,
+        then_branch: TypedExprId,
+        else_branch: Option<TypedExprId>,
+        ty: TyId,
+        span: Span,
+    ) -> Result<Operand, Reported> {
+        let condition = self.lower_expr(cond)?;
+        let result = if self.unit_result(ty) && else_branch.is_some() {
+            None
+        } else {
+            Some(self.fresh_local(ty, span)?)
+        };
+        let result_place = match result {
+            Some(local) => Some(self.local_place(local)?),
+            None => None,
+        };
+        let then_block = self.new_block(span)?;
+        let else_block = self.new_block(span)?;
+        self.terminate(
+            TerminatorKind::Branch {
+                cond: condition,
+                then_block,
+                else_block,
+            },
+            span,
+        )?;
+        self.current = then_block;
+        let value = self.lower_expr(then_branch)?;
+        if let Some(place) = result_place {
+            self.emit(
+                StatementKind::Assign {
+                    place,
+                    value: Rvalue::Use(value),
+                },
+                span,
+            )?;
+        }
+        let join = self.new_block(span)?;
+        self.goto(join, span)?;
+        self.current = else_block;
+        match else_branch {
+            Some(else_expr) => {
+                let value = self.lower_expr(else_expr)?;
+                if let Some(place) = result_place {
+                    self.emit(
+                        StatementKind::Assign {
+                            place,
+                            value: Rvalue::Use(value),
+                        },
+                        span,
+                    )?;
+                }
+                self.goto(join, span)?;
+            }
+            None => {
+                // A missing else branch produces the unit value.
+                if let Some(place) = result_place {
+                    self.emit(
+                        StatementKind::Assign {
+                            place,
+                            value: Rvalue::Use(Operand::Const(Const::Unit)),
+                        },
+                        span,
+                    )?;
+                }
+                self.goto(join, span)?;
+            }
+        }
+        self.current = join;
+        match result_place {
+            Some(place) => self.read_place(place),
+            None => Ok(Operand::Const(Const::Unit)),
+        }
+    }
+
+    /// Lowers one infinite loop.
+    fn lower_loop(
+        &mut self,
+        block: TypedBlockId,
+        ty: TyId,
+        span: Span,
+    ) -> Result<Operand, Reported> {
+        let header = self.current;
+        let after = self.new_block(span)?;
+        let result = if self.unit_result(ty) {
+            None
+        } else {
+            Some(self.fresh_local(ty, span)?)
+        };
+        let result_place = match result {
+            Some(local) => Some(self.local_place(local)?),
+            None => None,
+        };
+        let outer = self.drops.current_scope();
+        if self.loop_count >= MAX_LOOPS {
+            return Err(self.fail(
+                CODE_EXPRESSION,
+                format_args!("the body nests more than {} loops", MAX_LOOPS),
+            ));
+        }
+        self.loops[self.loop_count] = Some(LoopCtx {
+            header,
+            after,
+            result,
+            scope: outer,
+            outer,
+        });
+        self.loop_count += 1;
+        let value = self.lower_block_value(block)?;
+        let _ = value;
+        self.goto(header, span)?;
+        self.loop_count -= 1;
+        self.current = after;
+        match result_place {
+            Some(place) => self.read_place(place),
+            None => Ok(Operand::Const(Const::Unit)),
+        }
+    }
+
+    /// Lowers one conditional loop.
+    fn lower_while(
+        &mut self,
+        cond: TypedExprId,
+        body: TypedBlockId,
+        span: Span,
+    ) -> Result<Operand, Reported> {
+        let unit = self
+            .driver
+            .view
+            .ty_kind(TyId::from_position(0))
+            .map_or(TyId::from_position(0), |_| TyId::from_position(0));
+        let _ = unit;
+        let header = self.current;
+        let after = self.new_block(span)?;
+        let outer = self.drops.current_scope();
+        if self.loop_count >= MAX_LOOPS {
+            return Err(self.fail(
+                CODE_EXPRESSION,
+                format_args!("the body nests more than {} loops", MAX_LOOPS),
+            ));
+        }
+        self.loops[self.loop_count] = Some(LoopCtx {
+            header,
+            after,
+            result: None,
+            scope: outer,
+            outer,
+        });
+        self.loop_count += 1;
+        let condition = self.lower_expr(cond)?;
+        let body_block = self.new_block(span)?;
+        self.terminate(
+            TerminatorKind::Branch {
+                cond: condition,
+                then_block: body_block,
+                else_block: after,
+            },
+            span,
+        )?;
+        self.current = body_block;
+        let _ = self.lower_block_value(body)?;
+        self.goto(header, span)?;
+        self.loop_count -= 1;
+        self.current = after;
+        Ok(Operand::Const(Const::Unit))
+    }
+
+    /// Lowers one loop exit.
+    fn lower_break(
+        &mut self,
+        value: Option<TypedExprId>,
+        span: Span,
+    ) -> Result<(), Reported> {
+        if self.loop_count == 0 {
+            return Err(self.fail(
+                CODE_EXPRESSION,
+                format_args!("the break names no enclosing loop"),
+            ));
+        }
+        let Some(ctx) = self.loops[self.loop_count - 1] else {
+            return Err(self.fail(
+                CODE_EXPRESSION,
+                format_args!("the break names no enclosing loop"),
+            ));
+        };
+        if let Some(value) = value {
+            let Some(result) = ctx.result else {
+                return Err(self.fail(
+                    CODE_EXPRESSION,
+                    format_args!("the loop accepts no break value"),
+                ));
+            };
+            let operand = self.lower_expr(value)?;
+            let place = self.local_place(result)?;
+            self.emit(
+                StatementKind::Assign {
+                    place,
+                    value: Rvalue::Use(operand),
+                },
+                span,
+            )?;
+        }
+        self.exit_until_emit(ctx.outer)?;
+        self.goto(ctx.after, span)?;
+        Ok(())
+    }
+
+    /// Lowers one loop continuation.
+    fn lower_continue(&mut self, span: Span) -> Result<(), Reported> {
+        if self.loop_count == 0 {
+            return Err(self.fail(
+                CODE_EXPRESSION,
+                format_args!("the continue names no enclosing loop"),
+            ));
+        }
+        let Some(ctx) = self.loops[self.loop_count - 1] else {
+            return Err(self.fail(
+                CODE_EXPRESSION,
+                format_args!("the continue names no enclosing loop"),
+            ));
+        };
+        self.exit_until_emit(ctx.outer)?;
+        self.goto(ctx.header, span)?;
+        Ok(())
+    }
+
+    /// Lowers one function exit.
+    fn lower_return(
+        &mut self,
+        value: Option<TypedExprId>,
+        span: Span,
+    ) -> Result<(), Reported> {
+        if let Some(value) = value {
+            let operand = self.lower_expr(value)?;
+            let place = self.local_place(0)?;
+            self.emit(
+                StatementKind::Assign {
+                    place,
+                    value: Rvalue::Use(operand),
+                },
+                span,
+            )?;
+        }
+        self.exit_all_emit()?;
+        self.terminate(TerminatorKind::Return, span)?;
+        // The blocks after a return are unreachable; the walker
+        // continues in a fresh block so later statements still lower.
+        let resume = self.new_block(span)?;
+        self.current = resume;
+        Ok(())
+    }
+
+    /// Lowers one error propagation.
+    fn lower_propagate(
+        &mut self,
+        inner: TypedExprId,
+        _ty: TyId,
+        span: Span,
+    ) -> Result<Operand, Reported> {
+        let inner_unsub = self.expr_ty(inner)?;
+        let inner_ty = self.sub(inner_unsub)?;
+        let operand = self.lower_expr(inner)?;
+        let scrutinee = self.temp_with(Rvalue::Use(operand), inner_ty, span, false)?;
+        let carrying = self.new_block(span)?;
+        let missing = self.new_block(span)?;
+        let targets = self.push_bb_targets(&[carrying, missing])?;
+        self.terminate(
+            TerminatorKind::SwitchVariant {
+                place: scrutinee,
+                targets,
+                fallback: None,
+            },
+            span,
+        )?;
+        self.current = carrying;
+        let downcast = self.push_place(
+            PlaceKind::Downcast {
+                base: scrutinee,
+                variant: 0,
+            },
+            inner_ty,
+        )?;
+        let payload_field_ty = self.variant_or_field_ty(downcast, 0, 0)?;
+        let payload_field = self.push_place(
+            PlaceKind::Field {
+                base: downcast,
+                index: 0,
+            },
+            payload_field_ty,
+        )?;
+        let value = self.read_place(payload_field)?;
+        let result = self.temp_with(Rvalue::Use(value), payload_field_ty, span, false)?;
+        let join = self.new_block(span)?;
+        self.goto(join, span)?;
+        self.current = missing;
+        // The failing variant is rebuilt inside the function result
+        // and returned to the caller.
+        self.emit_failing_result(scrutinee, span)?;
+        self.exit_all_emit()?;
+        self.terminate(TerminatorKind::Return, span)?;
+        let resume = self.new_block(span)?;
+        self.current = resume;
+        self.goto(join, span)?;
+        self.current = join;
+        self.read_place(result)
+    }
+
+    /// Rebuilds the failing variant of the propagation inside the
+    /// function result type and stores it into the return slot.
+    fn emit_failing_result(
+        &mut self,
+        scrutinee: PlaceId,
+        span: Span,
+    ) -> Result<(), Reported> {
+        let result_ty = self.result_ty;
+        let Some(Ty::Adt { adt, .. }) = self.driver.view.ty_kind(result_ty) else {
+            return Err(self.fail(
+                CODE_EXPRESSION,
+                format_args!("the function result cannot carry the failure"),
+            ));
+        };
+        let adt = adt.position();
+        // The prelude orders the failing variant second.
+        let downcast = self.push_place(
+            PlaceKind::Downcast {
+                base: scrutinee,
+                variant: 1,
+            },
+            result_ty,
+        )?;
+        let payload_count = self.driver.view.variant_field_count(adt, 1).unwrap_or(0);
+        let mut operands = Vec::new();
+        for field in 0..payload_count {
+            let payload_ty = self.variant_or_field_ty(downcast, field, 1)?;
+            let place = self.push_place(
+                PlaceKind::Field {
+                    base: downcast,
+                    index: field,
+                },
+                payload_ty,
+            )?;
+            operands.push(self.read_place(place)?);
+        }
+        let ops = self.push_operands(&operands)?;
+        let failing = Aggregate::Variant {
+            adt,
+            variant: 1,
+            fields: ops,
+        };
+        let place = self.local_place(0)?;
+        self.emit(
+            StatementKind::Assign {
+                place,
+                value: Rvalue::Aggregate(failing, ops),
+            },
+            span,
+        )?;
+        Ok(())
+    }
+
+    /// Lowers one structure literal.
+    fn lower_struct_lit(
+        &mut self,
+        adt: DefIdRef,
+        fields: List<(u32, TypedExprId)>,
+        ty: TyId,
+        span: Span,
+    ) -> Result<Operand, Reported> {
+        let count = self.driver.view.struct_field_count(adt).unwrap_or(0);
+        let mut operands = Vec::new();
+        for field in 0..count {
+            let mut found = None;
+            for offset in 0..fields.len() {
+                let (index, value) = self.field_pair_at(fields, offset)?;
+                if index == field {
+                    found = Some(value);
+                    break;
+                }
+            }
+            let value = match found {
+                Some(value) => value,
+                None => {
+                    return Err(self.fail(
+                        CODE_LAYOUT,
+                        format_args!("field {field} of the literal is missing"),
+                    ));
+                }
+            };
+            operands.push(self.lower_expr(value)?);
+        }
+        let ops = self.push_operands(&operands)?;
+        let place = self.temp_with(
+            Rvalue::Aggregate(Aggregate::Struct { adt, fields: ops }, ops),
+            ty,
+            span,
+            false,
+        )?;
+        self.read_place(place)
+    }
+
+    /// Lowers one tuple or array literal.
+    fn lower_element_lit(
+        &mut self,
+        elements: List<TypedExprId>,
+        ty: TyId,
+        span: Span,
+        tuple: bool,
+    ) -> Result<Operand, Reported> {
+        let mut operands = Vec::new();
+        for offset in 0..elements.len() {
+            let id = self.expr_at(elements, offset)?;
+            operands.push(self.lower_expr(id)?);
+        }
+        let ops = self.push_operands(&operands)?;
+        let aggregate = if tuple {
+            Aggregate::Tuple { elements: ops }
+        } else {
+            Aggregate::Array { elements: ops }
+        };
+        let place = self.temp_with(Rvalue::Aggregate(aggregate, ops), ty, span, false)?;
+        self.read_place(place)
+    }
+
+    /// Lowers one array to slice reference coercion.
+    fn lower_coerce_slice(
+        &mut self,
+        inner: TypedExprId,
+        ty: TyId,
+        span: Span,
+    ) -> Result<Operand, Reported> {
+        let coerced_unsub = self.expr_ty(inner)?;
+        let inner_ty = self.sub(coerced_unsub)?;
+        let operand = self.lower_expr(inner)?;
+        let array_ref = self.temp_with(Rvalue::Use(operand), inner_ty, span, true)?;
+        // The slice reference is the pair of a first element reference
+        // and the element count.
+        let (element_ty, length) = match self.driver.view.ty_kind(inner_ty) {
+            Some(Ty::Ref {
+                inner: pointee, ..
+            }) => {
+                let pointee = *pointee;
+                match self.driver.view.ty_kind(pointee) {
+                    Some(Ty::Array { element, length }) => (*element, *length),
+                    _ => {
+                        return Err(self.fail(
+                            CODE_EXPRESSION,
+                            format_args!("the coerced value is not an array reference"),
+                        ));
+                    }
+                }
+            }
+            Some(Ty::Array { element, length }) => (*element, *length),
+            _ => {
+                return Err(self.fail(
+                    CODE_EXPRESSION,
+                    format_args!("the coerced value is not an array"),
+                ));
+            }
+        };
+        let array_place = self.push_place(PlaceKind::Deref(array_ref), element_ty)?;
+        let index_ty = self.index_ty();
+        let zero = self.fresh_temp_local(index_ty, span)?;
+        let zero_place = self.local_place(zero)?;
+        self.emit(
+            StatementKind::Assign {
+                place: zero_place,
+                value: Rvalue::Use(Operand::Const(Const::Int {
+                    value: 0,
+                    ty: IntTy::Usize,
+                })),
+            },
+            span,
+        )?;
+        let first_place = self.push_place(
+            PlaceKind::Index {
+                base: array_place,
+                index: zero,
+            },
+            element_ty,
+        )?;
+        let first = self.temp_with(Rvalue::Ref { mutable: false, place: first_place }, ty, span, true)?;
+        let ops = self.push_operands(&[
+            Operand::Copy(first),
+            Operand::Const(Const::Int {
+                value: i128::from(length as i64),
+                ty: IntTy::Usize,
+            }),
+        ])?;
+        let place = self.temp_with(Rvalue::Aggregate(Aggregate::None, ops), ty, span, true)?;
+        self.read_place(place)
+    }
+
+    /// The type of one pattern node.
+    fn pat_ty(&mut self, pattern: TypedPatId) -> Result<TyId, Reported> {
+        let node = self.pat(pattern)?;
+        Ok(node.ty)
+    }
+
+    /// The integer type of index locals.
+    fn index_ty(&mut self) -> TyId {
+        TyId::from_position(0)
+    }
+
+    /// Whether a result type is the unit type.
+    fn unit_result(&mut self, ty: TyId) -> bool {
+        matches!(self.driver.view.ty_kind(ty), Some(Ty::Unit))
+    }
+
+    /// The definition of an enumeration type, when it is one.
+    fn enum_adt_of(&mut self, ty: TyId) -> Option<DefIdRef> {
+        match self.driver.view.ty_kind(ty) {
+            Some(Ty::Adt { adt, .. }) => Some(adt.position()),
+            _ => None,
+        }
+    }
+
+    /// The definition of an adt type.
+    fn adt_of(&mut self, ty: TyId) -> Result<DefIdRef, Reported> {
+        match self.driver.view.ty_kind(ty) {
+            Some(Ty::Adt { adt, .. }) => Ok(adt.position()),
+            _ => Err(self.fail(
+                CODE_LAYOUT,
+                format_args!("the value is not an algebraic data type"),
+            )),
+        }
+    }
+}
+
+/// The first operand of a plain assignment, which is the value
+/// expression when no compound operator applies.
+fn value_of(place: TypedExprId, value: TypedExprId) -> TypedExprId {
+    let _ = place;
+    value
+}

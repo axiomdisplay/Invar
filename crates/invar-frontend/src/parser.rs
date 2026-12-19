@@ -48,7 +48,7 @@
 //! 10. `*`, `/`, `%`
 //! 11. cast `as`, left associative; a question mark after a cast
 //!     applies to the cast result
-//! 12. unary `!`, `-`, `move`, `&`, `&mut`
+//! 12. unary `!`, `-`, `*`, `move`, `&`, `&mut`
 //! 13. postfix: call `( ... )`, method `.name( ... )`, field `.name`,
 //!     tuple field `.0`, index `[ ... ]`, propagation `?`
 //! 14. primary: literals, paths, parenthesized expressions, tuples,
@@ -70,29 +70,46 @@
 //!
 //! Expression paths never carry generic arguments, so `<` after an
 //! expression path starts a comparison. Generic arguments appear in
-//! type paths, trait bounds, and paths of array lengths only.
+//! type paths, trait bounds, and paths of array lengths only. Type
+//! paths and trait bounds accept both path separators, `::` and the
+//! dotted spelling of module paths, so `impl core.marker.Copy for i32`
+//! and `impl core::marker::Copy for i32` parse alike.
 //!
-//! Lifetimes are recognized where the grammar expects them as single
-//! character character tokens, which is how the lexical surface spells
-//! `'a`, or as identifiers whose interned name begins with an
-//! apostrophe. Every lifetime identifier of the tree resolves to a
-//! name that begins with an apostrophe.
+//! Statement position accepts the block-like control flow expressions
+//! `if`, `while`, `loop`, `for`, `match`, and a bare block without a
+//! trailing semicolon, like Rust blocks; every other expression
+//! statement requires `;` or ends the block as the tail expression.
+//!
+//! Lifetimes are recognized where the grammar expects them. The lexer
+//! scans `'a`, `'_`, and `'static` as identifier tokens whose interned
+//! names include the leading apostrophe, while the quote, one
+//! character, quote form `'a'` stays a character literal. Every
+//! lifetime identifier of the tree therefore resolves to a name that
+//! begins with an apostrophe.
 //!
 //! `dyn` is not a reserved word of the lexical surface; the parser
 //! recognizes an identifier named `dyn` followed by a type start as
 //! the dynamic dispatch introducer and supports exactly one trait
-//! after it. The lexer merges `=>` and `->` into one arrow token, and
-//! the parser accepts either spelling in both the match arm and the
-//! return type positions.
+//! after it. The lexer produces distinct tokens for the return type
+//! arrow `->` and the match arm arrow `=>`; the return type position
+//! accepts only `->`, and the match arm position accepts `=>` as well
+//! as the `->` spelling of earlier drafts.
 //!
 //! Tuple variant patterns store positional sub patterns as pattern
 //! fields with synthetic decimal names `"0"`, `"1"`, and so on,
-//! because pattern fields always carry names. Where clauses of trait
-//! and impl declarations are folded into the generic parameter bound
-//! pairs, which is semantically equivalent to inline bounds. Imports
-//! and declarations may interleave; the stricter ordering of the
-//! specification grammar is left to later phases. Negative literals
-//! are normalized to a unary minus applied to the unsigned literal.
+//! because pattern fields always carry names. Generic parameters and
+//! where clauses appear on functions, traits, impls, and structs.
+//! Where clauses of trait, impl, and enum declarations are folded into
+//! the generic parameter bound pairs, which is semantically equivalent
+//! to inline bounds. Import paths accept `::` and the dotted spelling
+//! of module paths, so `use std.io.println;` and
+//! `use std::io::println;` are equivalent. Imports and declarations
+//! may interleave; the stricter ordering of the specification grammar
+//! is left to later phases. Methods of trait and impl bodies accept a
+//! visibility modifier. An inline `mod name { ... }` declaration holds
+//! its own declaration body, which the tree carries under the module
+//! item; nested inline modules are rejected. Negative literals are
+//! normalized to a unary minus applied to the unsigned literal.
 //!
 //! # Memory Management
 //!
@@ -143,8 +160,8 @@
 use crate::ast::{
     AstOutput, AttrKind, BinOp, Block, BlockId, ConstItem, EnumItem, Expr, ExprId, ExprKind,
     FieldAccess, FieldDef, FieldInit, FnItem, GenericArgs, GenericParams, Ident, ImplItem, Item,
-    ItemKind, LifetimeParam, MatchArm, Param, ParamKind, Pat, PatField, PatId, PatKind, Path,
-    PathId, Receiver, Stmt, StmtKind, StructItem, TraitBound, TraitItem, TypeId, TypeKind,
+    ItemKind, LifetimeParam, MatchArm, ModuleItem, Param, ParamKind, Pat, PatField, PatId, PatKind,
+    Path, PathId, Receiver, Stmt, StmtKind, StructItem, TraitBound, TraitItem, TypeId, TypeKind,
     TypeNode, TypeParam, UnOp, UseBinding, UseItem, UseItems, VariantDef, Visibility, WhereClause,
 };
 use crate::lexer::{Keyword, Lexed, Punct, Token, TokenKind, lex};
@@ -185,7 +202,11 @@ pub fn parse_file(
         Err(_) => Err(Reported),
         Ok(()) => {
             if parser.recorded_errors == 0 {
-                Ok(parser.finish(strings))
+                let items = match parser.seal_top_items() {
+                    Ok(items) => items,
+                    Err(Reported) => return Err(Reported),
+                };
+                Ok(parser.finish(strings, items))
             } else {
                 Err(Reported)
             }
@@ -236,8 +257,13 @@ struct Parser<'input> {
     module_declared: bool,
     /// The module path handle list.
     module_path: List<Symbol>,
-    /// Number of successfully parsed top level items.
-    top_item_count: u32,
+    /// Handles of the top level items, in source order.
+    top_item_handles: Arena<Index<Item>>,
+    /// Whether an inline module body pushed items between top level
+    /// items, which requires sealing the top level run.
+    inline_module_seen: bool,
+    /// Depth of inline module bodies currently being parsed.
+    module_depth: u32,
     /// Output arenas; see [`AstOutput`] for the field meanings.
     exprs: Arena<Expr>,
     pats: Arena<Pat>,
@@ -292,7 +318,9 @@ impl Parser<'_> {
             recorded_errors: 0,
             module_declared: false,
             module_path: List::from_positions(Index::<Symbol>::from_position(0), 0),
-            top_item_count: 0,
+            top_item_handles: Arena::new(),
+            inline_module_seen: false,
+            module_depth: 0,
             exprs: Arena::new(),
             pats: Arena::new(),
             stmts: Arena::new(),
@@ -323,11 +351,17 @@ impl Parser<'_> {
     }
 
     /// Moves the arenas and the literal storage into the output.
-    fn finish(self, strings: Bytes) -> AstOutput {
+    ///
+    /// The list of top level items comes from [`Self::seal_top_items`],
+    /// which the entry point runs first: the bodies of inline modules
+    /// sit between top level nodes in the arena, so the run is rebuilt
+    /// by copying the top level nodes when any inline module was
+    /// parsed. Files without inline modules keep their leading run.
+    fn finish(self, strings: Bytes, items: List<Item>) -> AstOutput {
         AstOutput {
             module_path: self.module_path,
             module_symbols: self.module_symbols,
-            items: List::from_positions(Index::<Item>::from_position(0), self.top_item_count),
+            items,
             exprs: self.exprs,
             pats: self.pats,
             stmts: self.stmts,
@@ -352,6 +386,39 @@ impl Parser<'_> {
             attrs: self.attrs,
             strings,
         }
+    }
+
+    /// Returns the list of top level items.
+    ///
+    /// Without inline modules every item node sits in the position its
+    /// handle records, so the leading arena run is the list. An inline
+    /// module pushes its body between top level nodes, so the recorded
+    /// handles are resealed: the top level nodes are copied into one
+    /// consecutive run at the end of the arena, exactly like the
+    /// expression and type lists built from scratch handles.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Reported`] when the arena cannot hold the copied run;
+    /// no diagnostic is recorded, following the documented exhaustion
+    /// contract of the parser.
+    fn seal_top_items(&mut self) -> Result<List<Item>, Reported> {
+        let count = self.top_item_handles.len();
+        if !self.inline_module_seen {
+            return Ok(List::from_positions(Index::<Item>::from_position(0), count));
+        }
+        let start = self.items.next_index();
+        for offset in 0..count {
+            let handle = *fetched(
+                &self.top_item_handles,
+                Index::<Index<Item>>::from_position(offset),
+            );
+            let node = *fetched(&self.items, handle);
+            if self.items.try_push(node).is_err() {
+                return Err(Reported);
+            }
+        }
+        Ok(List::from_positions(start, count))
     }
 
     // ------------------------------------------------ token access
@@ -448,6 +515,22 @@ impl Parser<'_> {
         matches!(
             kind,
             TokenKind::Ident(_) | TokenKind::Keyword(Keyword::SelfUpper | Keyword::SelfLower)
+        )
+    }
+
+    /// Whether one expression kind may close a statement without a
+    /// semicolon: the block-like control flow expressions and a bare
+    /// block, like Rust blocks. Every other expression statement
+    /// requires `;` or ends the block as the tail expression.
+    fn is_block_like_expr(kind: &ExprKind) -> bool {
+        matches!(
+            kind,
+            ExprKind::If { .. }
+                | ExprKind::While { .. }
+                | ExprKind::Loop(_)
+                | ExprKind::For { .. }
+                | ExprKind::Match { .. }
+                | ExprKind::Block(_)
         )
     }
 
@@ -586,12 +669,16 @@ impl Parser<'_> {
             .map_err(|_| Bail::Exhausted)
     }
 
-    /// Pushes one item node and counts it as a top level item.
+    /// Pushes one item node.
+    ///
+    /// The caller records the node as a top level item or leaves it to
+    /// an inline module body; the body of a module is pushed before the
+    /// module node itself, so the node of one completed declaration is
+    /// always the last node of the arena.
     fn push_item(&mut self, kind: ItemKind, span: Span) -> Result<(), Bail> {
         self.items
             .try_push(Item { kind, span })
             .map_err(|_| Bail::Exhausted)?;
-        self.top_item_count += 1;
         Ok(())
     }
 
@@ -708,6 +795,11 @@ impl Parser<'_> {
 
     /// Parses the module declaration, the imports, and the
     /// declarations, recovering once per broken item.
+    ///
+    /// Every successfully parsed declaration contributes exactly one
+    /// top level item, so the handle of its node is recorded after the
+    /// call. Inline module bodies push additional nodes below their
+    /// module item, which the sealing step untangles.
     fn parse_source_file(&mut self) -> Result<(), Bail> {
         self.parse_module_header()?;
         loop {
@@ -720,6 +812,11 @@ impl Parser<'_> {
                     Bail::Exhausted => return Err(Bail::Exhausted),
                     Bail::Diagnosed => self.recover_to_next_item(),
                 }
+            } else {
+                let handle = Index::<Item>::from_position(self.items.len().saturating_sub(1));
+                self.top_item_handles
+                    .try_push(handle)
+                    .map_err(|_| Bail::Exhausted)?;
             }
             if self.pos == before && !self.at_eof() {
                 // Guarantee progress even if a recovery routine fails.
@@ -832,7 +929,17 @@ impl Parser<'_> {
                         format_args!("visibility is not allowed on module declarations"),
                     ));
                 }
-                if self.module_declared {
+                self.reject_attributes(attrs, "inline modules")?;
+                if self.module_depth > 0 {
+                    return Err(self.syntax_error(
+                        200,
+                        span,
+                        format_args!("nested inline modules are not part of Invar 0.1"),
+                    ));
+                }
+                if self.at_inline_module_body() {
+                    self.parse_module_item(start)
+                } else if self.module_declared {
                     Err(self.syntax_error(
                         201,
                         span,
@@ -1241,7 +1348,7 @@ impl Parser<'_> {
 
     /// Parses one trait bound.
     fn parse_bound(&mut self) -> Result<TraitBound, Bail> {
-        let path = self.parse_path(true)?;
+        let path = self.parse_path(true, true)?;
         Ok(TraitBound { path })
     }
 
@@ -1356,7 +1463,8 @@ impl Parser<'_> {
     }
 
     /// Parses one struct declaration. Tuple structs are recognized and
-    /// rejected with error 212.
+    /// rejected with error 212. Generic parameters with inline bounds
+    /// appear between the name and the body.
     fn parse_struct_item(
         &mut self,
         visibility: Visibility,
@@ -1365,6 +1473,11 @@ impl Parser<'_> {
     ) -> Result<(), Bail> {
         self.advance();
         let name = self.parse_ident_token("a struct name")?;
+        let generics = if self.at_punct(Punct::Lt) {
+            self.parse_generic_params()?
+        } else {
+            self.empty_generic_params()
+        };
         let fields = if self.at_punct(Punct::LBrace) {
             self.parse_field_defs()?
         } else if self.at_punct(Punct::LParen) {
@@ -1385,6 +1498,7 @@ impl Parser<'_> {
         let item = StructItem {
             visibility,
             name,
+            generics,
             attrs,
             fields,
             span,
@@ -1437,6 +1551,14 @@ impl Parser<'_> {
     ) -> Result<(), Bail> {
         self.advance();
         let name = self.parse_ident_token("an enum name")?;
+        let mut generics = if self.at_punct(Punct::Lt) {
+            self.parse_generic_params()?
+        } else {
+            self.empty_generic_params()
+        };
+        if self.at_keyword(Keyword::Where) {
+            self.fold_where_bounds(&mut generics)?;
+        }
         if !self.at_punct(Punct::LBrace) {
             return Err(self.expected("`{` after the enum name"));
         }
@@ -1445,6 +1567,7 @@ impl Parser<'_> {
         let item = EnumItem {
             visibility,
             name,
+            generics,
             attrs,
             variants,
             span,
@@ -1610,6 +1733,10 @@ impl Parser<'_> {
     }
 
     /// Parses the method declarations of one trait or impl body.
+    ///
+    /// A method may carry a visibility modifier, which the method form
+    /// stores; the item level rules of the surrounding declaration
+    /// decide what the modifier means.
     fn parse_methods(&mut self, context: FnContext) -> Result<List<FnItem>, Bail> {
         self.advance();
         let start = self.fn_items.next_index();
@@ -1622,18 +1749,12 @@ impl Parser<'_> {
             if self.at_eof() {
                 return Err(self.expected("`}` to close the declaration body"));
             }
-            if self.at_keyword(Keyword::Pub) {
-                return Err(self.syntax_error(
-                    200,
-                    self.current_span(),
-                    format_args!("visibility is not allowed on methods"),
-                ));
-            }
+            let visibility = self.parse_visibility()?;
             if !self.at_keyword(Keyword::Fn) {
                 return Err(self.expected("a method declaration"));
             }
             let method_start = self.current_span();
-            self.parse_fn_item(Visibility::Private, context, method_start)?;
+            self.parse_fn_item(visibility, context, method_start)?;
             count += 1;
         }
         Ok(List::from_positions(start, count))
@@ -1666,13 +1787,19 @@ impl Parser<'_> {
     }
 
     /// Parses one use declaration with its three import forms.
+    ///
+    /// The import path separates segments with `::` and also accepts
+    /// the dotted spelling of module paths, so `use std.io.println;`
+    /// and `use std::io::println;` are equivalent.
     fn parse_use_item(&mut self, visibility: Visibility, start: Span) -> Result<(), Bail> {
         self.advance();
         let seg_start = self.idents.next_index();
         let first = self.parse_path_segment()?;
         self.idents.try_push(first).map_err(|_| Bail::Exhausted)?;
         let mut count = 1u32;
-        while self.at_punct(Punct::ColonColon) && Self::is_segment_start(self.nth(1)) {
+        while (self.at_punct(Punct::ColonColon) || self.at_punct(Punct::Dot))
+            && Self::is_segment_start(self.nth(1))
+        {
             self.advance();
             let segment = self.parse_path_segment()?;
             self.idents.try_push(segment).map_err(|_| Bail::Exhausted)?;
@@ -1755,9 +1882,113 @@ impl Parser<'_> {
         Ok(UseItems::Selection(List::from_positions(start, count)))
     }
 
+    /// Whether the cursor is at an inline module body: the `mod`
+    /// keyword, a module name, and an opening brace.
+    ///
+    /// The spelling separates the inline form from a second file level
+    /// module declaration, which never continues with a brace.
+    fn at_inline_module_body(&self) -> bool {
+        matches!(self.nth(1), TokenKind::Ident(_))
+            && matches!(self.nth(2), TokenKind::Punct(Punct::LBrace))
+    }
+
+    /// Parses one inline module declaration.
+    ///
+    /// The body holds declarations parsed like the top level of a file,
+    /// so imports and visibility modifiers of the body keep their item
+    /// forms. The body items are pushed first and the module item last,
+    /// which keeps the body one consecutive run of the item arena and
+    /// leaves the module node as the last pushed node for the top level
+    /// recorder. Later phases read the body through the module item.
+    fn parse_module_item(&mut self, start: Span) -> Result<(), Bail> {
+        self.advance();
+        let name = self.parse_ident_token("a module name")?;
+        if !self.at_punct(Punct::LBrace) {
+            return Err(self.expected("`{` to start the module body"));
+        }
+        self.advance();
+        let body_start = self.items.next_index();
+        self.module_depth += 1;
+        self.inline_module_seen = true;
+        let body = self.parse_module_body();
+        self.module_depth = self.module_depth.saturating_sub(1);
+        let () = body?;
+        let body_count = self.items.len() - body_start.position();
+        let items = List::from_positions(body_start, body_count);
+        let span = start.to(self.prev_span);
+        let item = ModuleItem { name, items };
+        self.push_item(ItemKind::Module(item), span)
+    }
+
+    /// Parses the declarations of one inline module body through the
+    /// closing brace, recovering once per broken item.
+    fn parse_module_body(&mut self) -> Result<(), Bail> {
+        loop {
+            if self.at_punct(Punct::RBrace) {
+                self.advance();
+                return Ok(());
+            }
+            if self.at_eof() {
+                return Err(self.expected("`}` to close the module body"));
+            }
+            let before = self.pos;
+            if let Err(bail) = self.parse_item() {
+                match bail {
+                    Bail::Exhausted => return Err(Bail::Exhausted),
+                    Bail::Diagnosed => self.recover_in_module_body(),
+                }
+            }
+            if self.pos == before && !self.at_eof() {
+                // Guarantee progress even if a recovery routine fails.
+                self.advance();
+            }
+        }
+    }
+
+    /// Skips to the next declaration keyword of the module body or to
+    /// the closing brace of the body, whichever comes first.
+    ///
+    /// The closing brace belongs to the module, so the recovery stops
+    /// before it and the body loop closes the module itself.
+    fn recover_in_module_body(&mut self) {
+        let mut depth: u32 = 0;
+        let mut consumed = 0u32;
+        while !self.at_eof() {
+            let stop = match self.kind() {
+                TokenKind::Punct(Punct::LBrace) => {
+                    depth += 1;
+                    false
+                }
+                TokenKind::Punct(Punct::RBrace) => {
+                    if depth == 0 {
+                        true
+                    } else {
+                        depth -= 1;
+                        false
+                    }
+                }
+                TokenKind::Keyword(keyword) if depth == 0 && Self::is_item_keyword(*keyword) => {
+                    consumed > 0
+                }
+                _ => false,
+            };
+            if stop {
+                return;
+            }
+            self.advance();
+            consumed += 1;
+        }
+    }
+
     // ------------------------------------------------ statements and blocks
 
     /// Parses one block: statements and an optional tail expression.
+    ///
+    /// Every expression statement requires a trailing semicolon, with
+    /// one exception: a block-like control flow expression (`if`,
+    /// `while`, `loop`, `for`, `match`, or a bare block) may close a
+    /// statement without a semicolon, like Rust blocks. A final
+    /// expression without a semicolon is the tail of the block.
     fn parse_block(&mut self) -> Result<BlockId, Bail> {
         let start = self.current_span();
         self.advance();
@@ -1834,6 +2065,19 @@ impl Parser<'_> {
                         count += 1;
                     } else if self.at_punct(Punct::RBrace) {
                         tail = Some(expr);
+                    } else if Self::is_block_like_expr(&fetched(&self.exprs, expr).kind) {
+                        // A control flow expression in statement position
+                        // closes the statement without a semicolon.
+                        let span = fetched(&self.exprs, expr).span;
+                        let stmt = Stmt {
+                            kind: StmtKind::ExprStmt {
+                                expr,
+                                has_semicolon: false,
+                            },
+                            span,
+                        };
+                        self.stmts.try_push(stmt).map_err(|_| Bail::Exhausted)?;
+                        count += 1;
                     } else {
                         return Err(self.expected("`;` or `}` after the expression"));
                     }
@@ -1989,7 +2233,7 @@ impl Parser<'_> {
     /// Parses a path pattern: a unit variant, a tuple variant payload,
     /// or a struct pattern.
     fn parse_path_pattern(&mut self, start: Span) -> Result<PatId, Bail> {
-        let path = self.parse_path(false)?;
+        let path = self.parse_path(false, false)?;
         let kind = if self.at_punct(Punct::LParen) {
             self.advance();
             let scratch = self.pat_scratch.next_index();
@@ -2167,7 +2411,7 @@ impl Parser<'_> {
             }
             TokenKind::Keyword(Keyword::Fn) => return self.parse_fn_type(start),
             TokenKind::Keyword(Keyword::SelfUpper) => {
-                let path = self.parse_path(true)?;
+                let path = self.parse_path(true, true)?;
                 TypeKind::Path { path }
             }
             TokenKind::Ident(sym) => {
@@ -2175,7 +2419,7 @@ impl Parser<'_> {
                     self.interner.resolve(*sym) == Some("dyn") && Self::can_start_type(self.nth(1));
                 if is_dyn {
                     self.advance();
-                    let path = self.parse_path(true)?;
+                    let path = self.parse_path(true, true)?;
                     if self.at_punct(Punct::Plus) {
                         return Err(self.syntax_error(
                             200,
@@ -2185,7 +2429,7 @@ impl Parser<'_> {
                     }
                     TypeKind::Dyn { path }
                 } else {
-                    let path = self.parse_path(true)?;
+                    let path = self.parse_path(true, true)?;
                     TypeKind::Path { path }
                 }
             }
@@ -2353,7 +2597,7 @@ impl Parser<'_> {
                 )
             }
             TokenKind::Ident(_) | TokenKind::Keyword(Keyword::SelfUpper) => {
-                let path = self.parse_path(false)?;
+                let path = self.parse_path(false, false)?;
                 let span = start.to(self.prev_span);
                 self.push_expr(ExprKind::Path(path), span)
             }
@@ -2373,13 +2617,21 @@ impl Parser<'_> {
 
     /// Parses one path with optional generic arguments on the final
     /// segment.
-    fn parse_path(&mut self, allow_args: bool) -> Result<PathId, Bail> {
+    ///
+    /// Segments separate with `::`; when `allow_dots` is set, the
+    /// dotted spelling of module paths separates segments as well,
+    /// which serves the type and bound positions where a dot cannot
+    /// mean anything else. Expression positions keep `::` only,
+    /// because a dot there is a field or method access.
+    fn parse_path(&mut self, allow_args: bool, allow_dots: bool) -> Result<PathId, Bail> {
         let start = self.current_span();
         let seg_start = self.idents.next_index();
         let first = self.parse_path_segment()?;
         self.idents.try_push(first).map_err(|_| Bail::Exhausted)?;
         let mut count = 1u32;
-        while self.at_punct(Punct::ColonColon) && Self::is_segment_start(self.nth(1)) {
+        while (self.at_punct(Punct::ColonColon) || (allow_dots && self.at_punct(Punct::Dot)))
+            && Self::is_segment_start(self.nth(1))
+        {
             self.advance();
             let segment = self.parse_path_segment()?;
             self.idents.try_push(segment).map_err(|_| Bail::Exhausted)?;
@@ -2545,7 +2797,9 @@ impl Parser<'_> {
     }
 
     /// Parses prefix operators. Unary binds looser than casts and
-    /// tighter than every binary operator.
+    /// tighter than every binary operator. The `*` prefix is the
+    /// dereference of a reference operand, so `3 * *radius` parses as
+    /// the product of three and a dereference.
     fn parse_unary(&mut self, allow_struct: bool) -> Result<ExprId, Bail> {
         let start = self.current_span();
         let kind = match self.kind() {
@@ -2562,6 +2816,14 @@ impl Parser<'_> {
                 let operand = self.parse_unary(allow_struct)?;
                 ExprKind::Unary {
                     op: UnOp::Neg,
+                    operand,
+                }
+            }
+            TokenKind::Punct(Punct::Star) => {
+                self.advance();
+                let operand = self.parse_unary(allow_struct)?;
+                ExprKind::Unary {
+                    op: UnOp::Deref,
                     operand,
                 }
             }
@@ -2778,7 +3040,7 @@ impl Parser<'_> {
                 ));
             }
             TokenKind::Keyword(Keyword::SelfLower | Keyword::SelfUpper) | TokenKind::Ident(_) => {
-                let path = self.parse_path(false)?;
+                let path = self.parse_path(false, false)?;
                 if allow_struct && self.at_punct(Punct::LBrace) {
                     return self.parse_struct_literal(path, start);
                 }
@@ -2926,7 +3188,7 @@ impl Parser<'_> {
             }
             let arm_span = self.current_span();
             let pattern = self.parse_pattern()?;
-            if !self.at_punct(Punct::Arrow) {
+            if !self.at_punct(Punct::FatArrow) && !self.at_punct(Punct::Arrow) {
                 return Err(self.expected("`=>` after the match pattern"));
             }
             self.advance();
@@ -3103,10 +3365,16 @@ impl Parser<'_> {
         let mut count = 0u32;
         if !self.at_punct(Punct::RParen) {
             loop {
-                let arg = self.parse_expr(true)?;
-                self.expr_scratch
-                    .try_push(arg)
+                // EXPERIMENT: reserve the slot before the argument
+                // parses, so a nested call cannot take it.
+                let slot = self
+                    .expr_scratch
+                    .try_push(ExprId::from_position(0))
                     .map_err(|_| Bail::Exhausted)?;
+                let arg = self.parse_expr(true)?;
+                if let Some(stored) = self.expr_scratch.get_mut(slot) {
+                    *stored = arg;
+                }
                 count += 1;
                 if !self.eat_punct(Punct::Comma) {
                     break;
@@ -3200,6 +3468,7 @@ impl Parser<'_> {
             TokenKind::Punct(Punct::Comma) => "a comma",
             TokenKind::Punct(Punct::Dot) => "a dot",
             TokenKind::Punct(Punct::Arrow) => "an arrow",
+            TokenKind::Punct(Punct::FatArrow) => "the match arm arrow `=>`",
             TokenKind::Punct(Punct::Question) => "the operator `?`",
             TokenKind::Punct(Punct::Pound) => "the attribute marker `#`",
             TokenKind::Eof => "the end of the file",

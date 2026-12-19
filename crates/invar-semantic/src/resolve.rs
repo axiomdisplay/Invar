@@ -78,7 +78,7 @@ use invar_frontend::ast::{
     AstOutput, Ident, ImplItem, Item, ItemKind, UseBinding, UseItem, UseItems, Visibility,
 };
 
-use crate::builtins::{BuiltinId, BuiltinRegistry};
+use crate::builtins::{BuiltinId, BuiltinRegistry, is_builtin_type};
 
 /// The result of resolving one path.
 ///
@@ -283,9 +283,7 @@ struct ModuleData {
 /// [`finish_imports`] once, and then hands the program to the type
 /// checker, which queries it through [`resolve_path`] and the accessors
 /// below.
-pub struct Program<'a> {
-    /// The session interner used to render names in diagnostics.
-    interner: &'a Interner,
+pub struct Program {
     /// The definition table; positions are definition identifiers.
     pub defs: Arena<DefData>,
     /// The module tree; positions are module identifiers.
@@ -306,8 +304,8 @@ pub struct Program<'a> {
     root: ModuleId,
 }
 
-impl<'a> Program<'a> {
-    /// Creates an empty program over the session interner.
+impl Program {
+    /// Creates an empty program.
     ///
     /// # How It Works
     ///
@@ -317,7 +315,7 @@ impl<'a> Program<'a> {
     /// # Errors
     ///
     /// Returns [`ArenaError`] when the root allocation fails.
-    pub fn new(interner: &'a Interner) -> Result<Self, ArenaError> {
+    pub fn new() -> Result<Self, ArenaError> {
         let mut modules = Arena::new();
         let symbols = Arena::new();
         let def_runs = Arena::new();
@@ -335,7 +333,6 @@ impl<'a> Program<'a> {
             children: empty_children,
         })?;
         Ok(Program {
-            interner,
             defs: Arena::new(),
             modules,
             symbols,
@@ -362,12 +359,15 @@ impl<'a> Program<'a> {
 
     /// Renders a symbol through the session interner.
     ///
-    /// Symbols that the interner does not know render as the marker
-    /// `<unknown>`; the resolver only queries symbols of the session,
-    /// so the marker is a defensive fallback.
+    /// The interner travels with the call, because the program owns no
+    /// interner of its own: the driver session owns the one interner
+    /// and every phase renders names through it. Symbols that the
+    /// interner does not know render as the marker `<unknown>`; the
+    /// resolver only queries symbols of the session, so the marker is
+    /// a defensive fallback.
     #[must_use]
-    pub fn name(&self, symbol: Symbol) -> &str {
-        self.interner.resolve(symbol).unwrap_or("<unknown>")
+    pub fn name<'i>(interner: &'i Interner, symbol: Symbol) -> &'i str {
+        interner.resolve(symbol).unwrap_or("<unknown>")
     }
 
     /// Looks up a named definition of a module.
@@ -679,9 +679,11 @@ enum Full {
 /// The walk holds the shared context of one query so that the helper
 /// methods stay within the argument count limits of the workspace lint
 /// configuration.
-struct Walk<'p, 'a> {
+struct Walk<'p> {
+    /// The session interner that renders names in diagnostics.
+    interner: &'p Interner,
     /// The program being queried.
-    program: &'p Program<'a>,
+    program: &'p Program,
     /// The builtin registry.
     registry: &'p BuiltinRegistry,
     /// The module the path starts from.
@@ -692,7 +694,7 @@ struct Walk<'p, 'a> {
     span: Span,
 }
 
-impl Walk<'_, '_> {
+impl Walk<'_> {
     /// Continues a path through an item definition.
     ///
     /// The item was matched at the current head; `rest` holds the
@@ -748,7 +750,10 @@ impl Walk<'_, '_> {
                     diags,
                     304,
                     self.span,
-                    format_args!("`{}` is private to its module", self.program.name(head)),
+                    format_args!(
+                        "`{}` is private to its module",
+                        Program::name(self.interner, head)
+                    ),
                 )?;
                 return Err(Reported);
             }
@@ -771,7 +776,7 @@ impl Walk<'_, '_> {
         diags: &mut Diagnostics,
         segments: &[Symbol],
     ) -> Result<Full, Reported> {
-        if let Some(path) = registry_path(self.program, self.registry, segments) {
+        if let Some(path) = registry_path(self.interner, self.program, self.registry, segments) {
             if let Some(id) = self.registry.lookup(path.as_slice()) {
                 return Ok(Full::Builtin(id));
             }
@@ -785,7 +790,7 @@ impl Walk<'_, '_> {
     /// Reports the original path as unresolvable and returns the
     /// sentinel.
     fn report_unresolved(&self, diags: &mut Diagnostics) -> Reported {
-        let text = SliceText::new(self.program, self.full);
+        let text = SliceText::new(self.interner, self.program, self.full);
         let _ = emit(
             diags,
             302,
@@ -816,14 +821,15 @@ impl Walk<'_, '_> {
 /// module path (code 301), a duplicate name in one module (code 303),
 /// or a storage failure (code 800).
 pub fn resolve_file(
-    program: &mut Program<'_>,
+    interner: &Interner,
+    program: &mut Program,
     _registry: &BuiltinRegistry,
     file: FileId,
     ast: &AstOutput,
     diags: &mut Diagnostics,
 ) -> Result<ModuleId, Reported> {
-    let module = register_module(program, file, ast, diags)?;
-    register_items(program, file, module, ast, diags)?;
+    let module = register_module(interner, program, file, ast, diags)?;
+    register_items(interner, program, file, module, ast, diags)?;
     Ok(module)
 }
 
@@ -841,7 +847,8 @@ pub fn resolve_file(
 /// unresolvable import (code 302), a private item access (code 304),
 /// or a storage failure (code 800).
 pub fn finish_imports(
-    program: &mut Program<'_>,
+    interner: &Interner,
+    program: &mut Program,
     registry: &BuiltinRegistry,
     diags: &mut Diagnostics,
 ) -> Result<(), Reported> {
@@ -870,7 +877,7 @@ pub fn finish_imports(
             };
             let (path, span) = (entry.path, entry.span);
             let Some(buffer) = program.run_path_buf(path) else {
-                let text = RunText::new(program, path, "::");
+                let text = RunText::new(interner, program, path, "::");
                 emit(
                     diags,
                     302,
@@ -879,7 +886,15 @@ pub fn finish_imports(
                 )?;
                 return Err(Reported);
             };
-            let outcome = resolve_full(program, registry, module, buffer.as_slice(), span, diags)?;
+            let outcome = resolve_full(
+                interner,
+                program,
+                registry,
+                module,
+                buffer.as_slice(),
+                span,
+                diags,
+            )?;
             let target = match outcome {
                 Full::Item(def) => ImportTarget::Item(def),
                 Full::Variant { adt, index } => ImportTarget::Variant { adt, index },
@@ -887,7 +902,7 @@ pub fn finish_imports(
                 Full::Module(child) => ImportTarget::Module(child),
                 Full::Namespace => ImportTarget::Namespace,
                 Full::Local => {
-                    let text = RunText::new(program, path, "::");
+                    let text = RunText::new(interner, program, path, "::");
                     emit(
                         diags,
                         302,
@@ -908,25 +923,28 @@ pub fn finish_imports(
 /// Resolves a path from inside a module for expression or type
 /// positions.
 ///
-/// Single segment paths that name no import binding and no item
-/// resolve to [`Res::Local`]; the type checker binds them or reports
-/// the missing name. Multi segment paths that resolve to a module or
-/// a builtin namespace also surface as [`Res::Local`], because those
-/// positions are not valid in expression or type contexts.
+/// Single segment paths that name no import binding and no module
+/// item resolve to the builtin the segment spells when the builtin
+/// names close with one, and otherwise to [`Res::Local`]; the type
+/// checker binds the local names or reports the missing name. Multi
+/// segment paths that resolve to a module or a builtin namespace also
+/// surface as [`Res::Local`], because those positions are not valid in
+/// expression or type contexts.
 ///
 /// # Errors
 ///
 /// Returns [`Reported`] after recording a diagnostic for an
 /// unresolvable path (code 302) or a private item access (code 304).
 pub fn resolve_path(
-    program: &Program<'_>,
+    interner: &Interner,
+    program: &Program,
     registry: &BuiltinRegistry,
     from_module: ModuleId,
     segments: &[Symbol],
     span: Span,
     diags: &mut Diagnostics,
 ) -> Result<Res, Reported> {
-    match resolve_full(program, registry, from_module, segments, span, diags)? {
+    match resolve_full(interner, program, registry, from_module, segments, span, diags)? {
         Full::Item(def) => Ok(Res::Item(def)),
         Full::Variant { adt, index } => Ok(Res::Variant { adt, index }),
         Full::Builtin(id) => Ok(Res::Builtin(id)),
@@ -939,13 +957,16 @@ pub fn resolve_path(
 /// # How It Works
 ///
 /// A single segment binds to an import binding, then an item of the
-/// starting module, and otherwise marks a local. A multi segment path
-/// binds its first segment in this order: an import binding, an item
-/// of the starting module, a top level module of the root, and a
-/// builtin root name. The remaining segments then walk modules and
-/// items or complete through the builtin registry.
+/// starting module, then the builtin the segment spells, and otherwise
+/// marks a local. A multi segment path binds its first segment in
+/// this order: an import binding, an item of the starting module, a
+/// top level module of the root, a builtin root name, and a builtin
+/// type name, whose associated functions the type checker resolves.
+/// The remaining segments then walk modules and items or complete
+/// through the builtin registry.
 fn resolve_full(
-    program: &Program<'_>,
+    interner: &Interner,
+    program: &Program,
     registry: &BuiltinRegistry,
     from_module: ModuleId,
     segments: &[Symbol],
@@ -954,6 +975,7 @@ fn resolve_full(
 ) -> Result<Full, Reported> {
     if program.module_data(from_module).is_none() {
         let walk = Walk {
+            interner,
             program,
             registry,
             from_module,
@@ -964,6 +986,7 @@ fn resolve_full(
     }
     let Some((&first, rest)) = segments.split_first() else {
         let walk = Walk {
+            interner,
             program,
             registry,
             from_module,
@@ -987,9 +1010,17 @@ fn resolve_full(
         if let Some(def) = program.def_in_module(from_module, first) {
             return Ok(Full::Item(def));
         }
+        // The builtin names close the implicit prelude scope: a bare
+        // segment that spells one names the builtin itself, so the
+        // builtins are in scope without an import and every explicit
+        // name shadows them.
+        if let Some(id) = registry.lookup_bare(Program::name(interner, first)) {
+            return Ok(Full::Builtin(id));
+        }
         return Ok(Full::Local);
     }
     let walk = Walk {
+        interner,
         program,
         registry,
         from_module,
@@ -1002,6 +1033,10 @@ fn resolve_full(
         return match target {
             ImportTarget::Item(def) => walk.finish_item(diags, def, rest),
             ImportTarget::Module(module) => walk.walk_module(diags, module, rest),
+            // A builtin type head carries associated functions the
+            // type checker resolves from the path; a builtin function
+            // accepts no continuation.
+            ImportTarget::Builtin(id) if is_builtin_type(id) => Ok(Full::Builtin(id)),
             ImportTarget::Builtin(_) | ImportTarget::Variant { .. } => {
                 Err(walk.report_unresolved(diags))
             }
@@ -1025,8 +1060,16 @@ fn resolve_full(
     if let Some(module) = program.child_module(program.root_module(), first) {
         return walk.walk_module(diags, module, rest);
     }
-    if registry.is_builtin_root(program.name(first)) {
+    if registry.is_builtin_root(Program::name(interner, first)) {
         return walk.builtin_or_namespace(diags, segments);
+    }
+    // A bare builtin type head, such as `SystemAllocator` of
+    // `SystemAllocator::new`, reaches the type checker with the path
+    // intact, so the associated function resolves there.
+    if let Some(id) = registry.lookup_bare(Program::name(interner, first))
+        && is_builtin_type(id)
+    {
+        return Ok(Full::Builtin(id));
     }
     Err(walk.report_unresolved(diags))
 }
@@ -1041,7 +1084,8 @@ fn resolve_full(
 /// without an owner was created as an intermediate of another
 /// declaration and is adopted by this file.
 fn register_module(
-    program: &mut Program<'_>,
+    interner: &Interner,
+    program: &mut Program,
     file: FileId,
     ast: &AstOutput,
     diags: &mut Diagnostics,
@@ -1074,7 +1118,7 @@ fn register_module(
                         Span::point(file, 0),
                         format_args!(
                             "module `{}` is declared by another file",
-                            RunText::new(program, run, ".")
+                            RunText::new(interner, program, run, ".")
                         ),
                     )?;
                     return Err(Reported);
@@ -1150,7 +1194,8 @@ fn register_module(
 // branch is a short table entry, so the length is deliberate.
 #[allow(clippy::too_many_lines)]
 fn register_items(
-    program: &mut Program<'_>,
+    interner: &Interner,
+    program: &mut Program,
     file: FileId,
     module: ModuleId,
     ast: &AstOutput,
@@ -1160,6 +1205,7 @@ fn register_items(
         match item.kind {
             ItemKind::Fn(inner) => {
                 register_def(
+                    interner,
                     program,
                     module,
                     DefData {
@@ -1178,6 +1224,7 @@ fn register_items(
             }
             ItemKind::Struct(inner) => {
                 register_def(
+                    interner,
                     program,
                     module,
                     DefData {
@@ -1196,6 +1243,7 @@ fn register_items(
             }
             ItemKind::Enum(inner) => {
                 let def = register_def(
+                    interner,
                     program,
                     module,
                     DefData {
@@ -1224,6 +1272,7 @@ fn register_items(
             }
             ItemKind::Trait(inner) => {
                 register_def(
+                    interner,
                     program,
                     module,
                     DefData {
@@ -1242,6 +1291,7 @@ fn register_items(
             }
             ItemKind::Const(inner) => {
                 register_def(
+                    interner,
                     program,
                     module,
                     DefData {
@@ -1278,7 +1328,14 @@ fn register_items(
                 }
             }
             ItemKind::Use(inner) => {
-                register_use(program, module, ast, &inner, diags)?;
+                register_use(interner, program, module, ast, &inner, diags)?;
+            }
+            ItemKind::Module { .. } => {
+                // The declarations of an inline module body belong to a
+                // nested module of the program tree. This resolver
+                // version models one module per file, so the body is
+                // carried by the tree for the phase that models nested
+                // modules and registers nothing here.
             }
         }
     }
@@ -1299,7 +1356,8 @@ fn register_items(
 /// Returns [`Reported`] after recording code 303 for a duplicate name
 /// or code 800 for a storage failure.
 fn register_def(
-    program: &mut Program<'_>,
+    interner: &Interner,
+    program: &mut Program,
     module: ModuleId,
     data: DefData,
     span: Span,
@@ -1312,7 +1370,7 @@ fn register_def(
             span,
             format_args!(
                 "name `{}` is declared twice in this module",
-                program.name(data.name)
+                Program::name(interner, data.name)
             ),
         )?;
         return Err(Reported);
@@ -1339,7 +1397,7 @@ fn register_def(
 /// scanning the public definition arena, while the module name space
 /// stays untouched.
 fn push_anonymous(
-    program: &mut Program<'_>,
+    program: &mut Program,
     data: DefData,
     diags: &mut Diagnostics,
 ) -> Result<(), Reported> {
@@ -1385,7 +1443,8 @@ struct BindingData {
 /// `use a::b::{c, d as e};` binds `c` to `a::b::c` and `e` to
 /// `a::b::d`, and `use a::b as c;` binds `c` to `a::b`.
 fn register_use(
-    program: &mut Program<'_>,
+    interner: &Interner,
+    program: &mut Program,
     module: ModuleId,
     ast: &AstOutput,
     use_item: &UseItem,
@@ -1406,7 +1465,7 @@ fn register_use(
                 extra: None,
                 name: bound,
             };
-            append_binding(program, module, ast, &binding, use_item.span, diags)?;
+            append_binding(interner, program, module, ast, &binding, use_item.span, diags)?;
         }
         UseItems::Selection(selection) => {
             for (_, binding) in ast.use_bindings.iter_list(selection) {
@@ -1422,7 +1481,7 @@ fn register_use(
                         name: alias.sym,
                     },
                 };
-                append_binding(program, module, ast, &binding, use_item.span, diags)?;
+                append_binding(interner, program, module, ast, &binding, use_item.span, diags)?;
             }
         }
     }
@@ -1452,7 +1511,8 @@ fn last_segment_symbol(ast: &AstOutput, segments: List<Ident>) -> Option<Symbol>
 /// Returns [`Reported`] after recording code 303 for a duplicate name
 /// or code 800 for a storage failure.
 fn append_binding(
-    program: &mut Program<'_>,
+    interner: &Interner,
+    program: &mut Program,
     module: ModuleId,
     ast: &AstOutput,
     binding: &BindingData,
@@ -1466,7 +1526,7 @@ fn append_binding(
             span,
             format_args!(
                 "name `{}` is declared twice in this module",
-                program.name(binding.name)
+                Program::name(interner, binding.name)
             ),
         )?;
         return Err(Reported);
@@ -1525,17 +1585,18 @@ fn append_binding(
 /// The translated path, or `None` when the path is empty, exceeds the
 /// buffer bound, or contains an unknown segment name.
 fn registry_path(
-    program: &Program<'_>,
+    interner: &Interner,
+    program: &Program,
     registry: &BuiltinRegistry,
     segments: &[Symbol],
 ) -> Option<RegistryPath> {
     if segments.is_empty() || segments.len() > MAX_PATH_SEGMENTS {
         return None;
     }
-    let first = registry.segment(program.name(segments[0]))?;
+    let first = registry.segment(Program::name(interner, segments[0]))?;
     let mut path = RegistryPath::new(first);
     for &symbol in &segments[1..] {
-        let translated = registry.segment(program.name(symbol))?;
+        let translated = registry.segment(Program::name(interner, symbol))?;
         path.push(translated);
     }
     Some(path)
@@ -1572,27 +1633,33 @@ fn arena_failed(diags: &mut Diagnostics, span: Span, error: ArenaError) -> Repor
 }
 
 /// Renders a symbol slice with `::` separators for diagnostics.
-struct SliceText<'p, 'a> {
-    /// The program that resolves the symbols.
-    program: &'p Program<'a>,
+struct SliceText<'p> {
+    /// The session interner that resolves the symbols.
+    interner: &'p Interner,
+    /// The program that stores the symbol runs.
+    program: &'p Program,
     /// The symbols to render.
     symbols: &'p [Symbol],
 }
 
-impl<'p, 'a> SliceText<'p, 'a> {
+impl<'p> SliceText<'p> {
     /// Creates the renderer for one symbol slice.
-    fn new(program: &'p Program<'a>, symbols: &'p [Symbol]) -> Self {
-        SliceText { program, symbols }
+    fn new(interner: &'p Interner, program: &'p Program, symbols: &'p [Symbol]) -> Self {
+        SliceText {
+            interner,
+            program,
+            symbols,
+        }
     }
 }
 
-impl fmt::Display for SliceText<'_, '_> {
+impl fmt::Display for SliceText<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (position, symbol) in self.symbols.iter().enumerate() {
             if position > 0 {
                 f.write_str("::")?;
             }
-            f.write_str(self.program.name(*symbol))?;
+            f.write_str(Program::name(self.interner, *symbol))?;
         }
         Ok(())
     }
@@ -1600,19 +1667,27 @@ impl fmt::Display for SliceText<'_, '_> {
 
 /// Renders a stored symbol run with a configurable separator for
 /// diagnostics.
-struct RunText<'p, 'a> {
-    /// The program that resolves the symbols.
-    program: &'p Program<'a>,
+struct RunText<'p> {
+    /// The session interner that resolves the symbols.
+    interner: &'p Interner,
+    /// The program that stores the symbol runs.
+    program: &'p Program,
     /// The symbol run to render.
     run: List<Symbol>,
     /// The separator between segments.
     separator: &'static str,
 }
 
-impl<'p, 'a> RunText<'p, 'a> {
+impl<'p> RunText<'p> {
     /// Creates the renderer for one symbol run.
-    fn new(program: &'p Program<'a>, run: List<Symbol>, separator: &'static str) -> Self {
+    fn new(
+        interner: &'p Interner,
+        program: &'p Program,
+        run: List<Symbol>,
+        separator: &'static str,
+    ) -> Self {
         RunText {
+            interner,
             program,
             run,
             separator,
@@ -1620,13 +1695,13 @@ impl<'p, 'a> RunText<'p, 'a> {
     }
 }
 
-impl fmt::Display for RunText<'_, '_> {
+impl fmt::Display for RunText<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (position, (_, symbol)) in self.program.symbols.iter_list(self.run).enumerate() {
             if position > 0 {
                 f.write_str(self.separator)?;
             }
-            f.write_str(self.program.name(*symbol))?;
+            f.write_str(Program::name(self.interner, *symbol))?;
         }
         Ok(())
     }
@@ -1662,18 +1737,26 @@ mod tests {
 
     /// Resolves one parsed file of the test program.
     fn resolve(
-        program: &mut Program<'_>,
+        interner: &Interner,
+        program: &mut Program,
         registry: &BuiltinRegistry,
         parsed: &Parsed,
         diags: &mut Diagnostics,
     ) -> Result<ModuleId, Reported> {
-        resolve_file(program, registry, parsed.file, &parsed.ast, diags)
+        resolve_file(
+            interner,
+            program,
+            registry,
+            parsed.file,
+            &parsed.ast,
+            diags,
+        )
     }
 
     /// Resolves a path of names from a module.
     fn resolve_names(
         interner: &Interner,
-        program: &Program<'_>,
+        program: &Program,
         registry: &BuiltinRegistry,
         module: ModuleId,
         file: FileId,
@@ -1682,6 +1765,7 @@ mod tests {
     ) -> Result<Res, Reported> {
         let (buffer, len) = segments(interner, names);
         resolve_path(
+            interner,
             program,
             registry,
             module,
@@ -1691,8 +1775,8 @@ mod tests {
         )
     }
 
-    /// Interns every path name a test will query, before the program
-    /// borrows the interner for its lifetime.
+    /// Interns every path name a test will query, so the `sym` helper
+    /// resolves each name the sources share.
     fn preintern(interner: &mut Interner, names: &[&str]) {
         for name in names {
             interner
@@ -1749,11 +1833,11 @@ mod tests {
             "mod app.net;\nfn deep() -> i32 { 1 }\n",
         );
         let registry = BuiltinRegistry::new().expect("registry builds");
-        let mut program = Program::new(&interner).expect("program builds");
-        let app =
-            resolve(&mut program, &registry, &first, &mut diags).expect("first file resolves");
-        let net =
-            resolve(&mut program, &registry, &second, &mut diags).expect("second file resolves");
+        let mut program = Program::new().expect("program builds");
+        let app = resolve(&interner, &mut program, &registry, &first, &mut diags)
+            .expect("first file resolves");
+        let net = resolve(&interner, &mut program, &registry, &second, &mut diags)
+            .expect("second file resolves");
         assert_eq!(program.root_module(), 0);
         assert_eq!(program.module_count(), 3);
         assert_ne!(app, net);
@@ -1768,7 +1852,7 @@ mod tests {
         assert_eq!(program.def(limit).map(|data| data.module), Some(app));
         assert!(program.def_in_module(net, sym(&interner, "deep")).is_some());
         assert!(program.def_in_module(app, sym(&interner, "deep")).is_none());
-        assert_eq!(program.name(sym(&interner, "helper")), "helper");
+        assert_eq!(Program::name(&interner, sym(&interner, "helper")), "helper");
     }
 
     /// Two files that declare the same full path are rejected.
@@ -1792,9 +1876,10 @@ mod tests {
             "mod app.dup;\nfn two() -> i32 { 1 }\n",
         );
         let registry = BuiltinRegistry::new().expect("registry builds");
-        let mut program = Program::new(&interner).expect("program builds");
-        resolve(&mut program, &registry, &first, &mut diags).expect("first file resolves");
-        let outcome = resolve(&mut program, &registry, &second, &mut diags);
+        let mut program = Program::new().expect("program builds");
+        resolve(&interner, &mut program, &registry, &first, &mut diags)
+            .expect("first file resolves");
+        let outcome = resolve(&interner, &mut program, &registry, &second, &mut diags);
         assert!(outcome.is_err());
         assert!(diags.has_errors());
         let text = rendered(&diags, &sources);
@@ -1824,9 +1909,11 @@ mod tests {
             "mod app.inner.deep;\nfn long() -> i32 { 1 }\n",
         );
         let registry = BuiltinRegistry::new().expect("registry builds");
-        let mut program = Program::new(&interner).expect("program builds");
-        resolve(&mut program, &registry, &short, &mut diags).expect("short file resolves");
-        let deep = resolve(&mut program, &registry, &long, &mut diags).expect("long file resolves");
+        let mut program = Program::new().expect("program builds");
+        resolve(&interner, &mut program, &registry, &short, &mut diags)
+            .expect("short file resolves");
+        let deep = resolve(&interner, &mut program, &registry, &long, &mut diags)
+            .expect("long file resolves");
         assert_eq!(program.module_count(), 4);
         assert!(
             program
@@ -1857,11 +1944,12 @@ mod tests {
             "mod app;\nuse lib::helper;\n",
         );
         let registry = BuiltinRegistry::new().expect("registry builds");
-        let mut program = Program::new(&interner).expect("program builds");
-        let lib_module =
-            resolve(&mut program, &registry, &library, &mut diags).expect("library resolves");
-        let app_module = resolve(&mut program, &registry, &app, &mut diags).expect("app resolves");
-        finish_imports(&mut program, &registry, &mut diags).expect("imports resolve");
+        let mut program = Program::new().expect("program builds");
+        let lib_module = resolve(&interner, &mut program, &registry, &library, &mut diags)
+            .expect("library resolves");
+        let app_module = resolve(&interner, &mut program, &registry, &app, &mut diags)
+            .expect("app resolves");
+        finish_imports(&interner, &mut program, &registry, &mut diags).expect("imports resolve");
         let outcome = resolve_names(
             &interner,
             &program,
@@ -1899,11 +1987,12 @@ mod tests {
             "mod app;\nuse lib::{alpha as a, beta};\nuse lib::helper as h;\n",
         );
         let registry = BuiltinRegistry::new().expect("registry builds");
-        let mut program = Program::new(&interner).expect("program builds");
-        let lib_module =
-            resolve(&mut program, &registry, &library, &mut diags).expect("library resolves");
-        let app_module = resolve(&mut program, &registry, &app, &mut diags).expect("app resolves");
-        finish_imports(&mut program, &registry, &mut diags).expect("imports resolve");
+        let mut program = Program::new().expect("program builds");
+        let lib_module = resolve(&interner, &mut program, &registry, &library, &mut diags)
+            .expect("library resolves");
+        let app_module = resolve(&interner, &mut program, &registry, &app, &mut diags)
+            .expect("app resolves");
+        finish_imports(&interner, &mut program, &registry, &mut diags).expect("imports resolve");
         for (bound, target) in [("a", "alpha"), ("beta", "beta"), ("h", "helper")] {
             let outcome = resolve_names(
                 &interner,
@@ -1943,11 +2032,12 @@ mod tests {
             "mod app;\nuse lib::Status;\nuse lib::Status::Idle;\n",
         );
         let registry = BuiltinRegistry::new().expect("registry builds");
-        let mut program = Program::new(&interner).expect("program builds");
-        let lib_module =
-            resolve(&mut program, &registry, &library, &mut diags).expect("library resolves");
-        let app_module = resolve(&mut program, &registry, &app, &mut diags).expect("app resolves");
-        finish_imports(&mut program, &registry, &mut diags).expect("imports resolve");
+        let mut program = Program::new().expect("program builds");
+        let lib_module = resolve(&interner, &mut program, &registry, &library, &mut diags)
+            .expect("library resolves");
+        let app_module = resolve(&interner, &mut program, &registry, &app, &mut diags)
+            .expect("app resolves");
+        finish_imports(&interner, &mut program, &registry, &mut diags).expect("imports resolve");
         let status = program
             .def_in_module(lib_module, sym(&interner, "Status"))
             .expect("enum registers");
@@ -2002,8 +2092,8 @@ mod tests {
             "mod twice;\nfn f() -> i32 { 0 }\nfn f() -> i32 { 1 }\n",
         );
         let registry = BuiltinRegistry::new().expect("registry builds");
-        let mut program = Program::new(&interner).expect("program builds");
-        let outcome = resolve(&mut program, &registry, &twice, &mut diags);
+        let mut program = Program::new().expect("program builds");
+        let outcome = resolve(&interner, &mut program, &registry, &twice, &mut diags);
         assert!(outcome.is_err());
         let text = rendered(&diags, &sources);
         assert!(text.contains("error[IVE303]"));
@@ -2024,9 +2114,10 @@ mod tests {
             "app.iv",
             "mod app;\nuse lib::g;\nfn g() -> i32 { 1 }\n",
         );
-        let mut program = Program::new(&interner).expect("program builds");
-        resolve(&mut program, &registry, &library, &mut diags).expect("library resolves");
-        let outcome = resolve(&mut program, &registry, &app, &mut diags);
+        let mut program = Program::new().expect("program builds");
+        resolve(&interner, &mut program, &registry, &library, &mut diags)
+            .expect("library resolves");
+        let outcome = resolve(&interner, &mut program, &registry, &app, &mut diags);
         assert!(outcome.is_err());
         assert!(rendered(&diags, &sources).contains("error[IVE303]"));
     }
@@ -2053,10 +2144,12 @@ mod tests {
             "mod app;\nuse lib::secret;\n",
         );
         let registry = BuiltinRegistry::new().expect("registry builds");
-        let mut program = Program::new(&interner).expect("program builds");
-        resolve(&mut program, &registry, &library, &mut diags).expect("library resolves");
-        let app_module = resolve(&mut program, &registry, &app, &mut diags).expect("app resolves");
-        let outcome = finish_imports(&mut program, &registry, &mut diags);
+        let mut program = Program::new().expect("program builds");
+        resolve(&interner, &mut program, &registry, &library, &mut diags)
+            .expect("library resolves");
+        let app_module = resolve(&interner, &mut program, &registry, &app, &mut diags)
+            .expect("app resolves");
+        let outcome = finish_imports(&interner, &mut program, &registry, &mut diags);
         assert!(outcome.is_err());
         let text = rendered(&diags, &sources);
         assert!(text.contains("error[IVE304]"));
@@ -2099,11 +2192,12 @@ mod tests {
             "mod app;\nuse lib::open;\nuse lib::shared;\n",
         );
         let registry = BuiltinRegistry::new().expect("registry builds");
-        let mut program = Program::new(&interner).expect("program builds");
-        let lib_module =
-            resolve(&mut program, &registry, &library, &mut diags).expect("library resolves");
-        let app_module = resolve(&mut program, &registry, &app, &mut diags).expect("app resolves");
-        finish_imports(&mut program, &registry, &mut diags).expect("imports resolve");
+        let mut program = Program::new().expect("program builds");
+        let lib_module = resolve(&interner, &mut program, &registry, &library, &mut diags)
+            .expect("library resolves");
+        let app_module = resolve(&interner, &mut program, &registry, &app, &mut diags)
+            .expect("app resolves");
+        finish_imports(&interner, &mut program, &registry, &mut diags).expect("imports resolve");
         for name in ["open", "shared"] {
             let outcome = resolve_names(
                 &interner,
@@ -2158,8 +2252,9 @@ mod tests {
                 "Copy",
             ],
         );
-        let mut program = Program::new(&interner).expect("program builds");
-        let app_module = resolve(&mut program, &registry, &app, &mut diags).expect("app resolves");
+        let mut program = Program::new().expect("program builds");
+        let app_module = resolve(&interner, &mut program, &registry, &app, &mut diags)
+            .expect("app resolves");
         let cases = [
             (
                 ["core", "alloc", "SystemAllocator"].as_slice(),
@@ -2193,9 +2288,10 @@ mod tests {
         );
         let registry = BuiltinRegistry::new().expect("registry builds");
         preintern(&mut interner, &["SystemAllocator", "println"]);
-        let mut program = Program::new(&interner).expect("program builds");
-        let app_module = resolve(&mut program, &registry, &app, &mut diags).expect("app resolves");
-        finish_imports(&mut program, &registry, &mut diags).expect("imports resolve");
+        let mut program = Program::new().expect("program builds");
+        let app_module = resolve(&interner, &mut program, &registry, &app, &mut diags)
+            .expect("app resolves");
+        finish_imports(&interner, &mut program, &registry, &mut diags).expect("imports resolve");
         let outcome = resolve_names(
             &interner,
             &program,
@@ -2243,10 +2339,12 @@ mod tests {
         );
         let registry = BuiltinRegistry::new().expect("registry builds");
         preintern(&mut interner, &["println", "Vec"]);
-        let mut program = Program::new(&interner).expect("program builds");
-        resolve(&mut program, &registry, &prelude, &mut diags).expect("prelude resolves");
-        let app_module = resolve(&mut program, &registry, &app, &mut diags).expect("app resolves");
-        finish_imports(&mut program, &registry, &mut diags).expect("imports resolve");
+        let mut program = Program::new().expect("program builds");
+        resolve(&interner, &mut program, &registry, &prelude, &mut diags)
+            .expect("prelude resolves");
+        let app_module = resolve(&interner, &mut program, &registry, &app, &mut diags)
+            .expect("app resolves");
+        finish_imports(&interner, &mut program, &registry, &mut diags).expect("imports resolve");
         let outcome = resolve_names(
             &interner,
             &program,
@@ -2298,8 +2396,9 @@ mod tests {
         );
         let registry = BuiltinRegistry::new().expect("registry builds");
         preintern(&mut interner, &["Active", "Bogus"]);
-        let mut program = Program::new(&interner).expect("program builds");
-        let app_module = resolve(&mut program, &registry, &app, &mut diags).expect("app resolves");
+        let mut program = Program::new().expect("program builds");
+        let app_module = resolve(&interner, &mut program, &registry, &app, &mut diags)
+            .expect("app resolves");
         let status = program
             .def_in_module(app_module, sym(&interner, "Status"))
             .expect("enum registers");
@@ -2366,8 +2465,9 @@ mod tests {
         );
         let registry = BuiltinRegistry::new().expect("registry builds");
         preintern(&mut interner, &["no", "such", "path", "undefined", "left"]);
-        let mut program = Program::new(&interner).expect("program builds");
-        let app_module = resolve(&mut program, &registry, &app, &mut diags).expect("app resolves");
+        let mut program = Program::new().expect("program builds");
+        let app_module = resolve(&interner, &mut program, &registry, &app, &mut diags)
+            .expect("app resolves");
         let outcome = resolve_names(
             &interner,
             &program,
@@ -2419,9 +2519,10 @@ mod tests {
             "mod app;\nuse no::such;\n",
         );
         let registry = BuiltinRegistry::new().expect("registry builds");
-        let mut program = Program::new(&interner).expect("program builds");
-        resolve(&mut program, &registry, &app, &mut diags).expect("app resolves");
-        let outcome = finish_imports(&mut program, &registry, &mut diags);
+        let mut program = Program::new().expect("program builds");
+        resolve(&interner, &mut program, &registry, &app, &mut diags)
+            .expect("app resolves");
+        let outcome = finish_imports(&interner, &mut program, &registry, &mut diags);
         assert!(outcome.is_err());
         let text = rendered(&diags, &sources);
         assert!(text.contains("error[IVE302]"));
@@ -2444,8 +2545,9 @@ mod tests {
             "mod app;\nstruct Point { x: i32, y: i32 }\nimpl Point { fn zero_x() -> i32 { 0 } }\ntrait Shape { fn area() -> i32; }\n",
         );
         let registry = BuiltinRegistry::new().expect("registry builds");
-        let mut program = Program::new(&interner).expect("program builds");
-        let app_module = resolve(&mut program, &registry, &app, &mut diags).expect("app resolves");
+        let mut program = Program::new().expect("program builds");
+        let app_module = resolve(&interner, &mut program, &registry, &app, &mut diags)
+            .expect("app resolves");
         let point = program
             .def_in_module(app_module, sym(&interner, "Point"))
             .expect("struct registers");

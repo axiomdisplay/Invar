@@ -305,10 +305,15 @@ impl DropElaborator {
     /// previously tracked and initialized.
     pub fn mark_moved(&mut self, local: LocalId) -> bool {
         let mut found = false;
-        for (_, entry) in self.entries.iter() {
-            if entry.place.local() == Some(local) && entry.state == OwnState::Initialized {
-                entry.state = OwnState::Moved;
-                found = true;
+        let len = self.entries.len();
+        for position in 0..len {
+            if let Some(entry) = self.entries.get_mut(Index::from_position(position)) {
+                if entry.place.local() == Some(local)
+                    && entry.state == OwnState::Initialized
+                {
+                    entry.state = OwnState::Moved;
+                    found = true;
+                }
             }
         }
         found
@@ -318,9 +323,12 @@ impl DropElaborator {
     /// already consumed the value, for example in the assignment
     /// replacement sequence.
     pub fn mark_destroyed(&mut self, place: EntryPlace) {
-        for (_, entry) in self.entries.iter() {
-            if entry.place == place {
-                entry.state = OwnState::Destroyed;
+        let len = self.entries.len();
+        for position in 0..len {
+            if let Some(entry) = self.entries.get_mut(Index::from_position(position)) {
+                if entry.place == place {
+                    entry.state = OwnState::Destroyed;
+                }
             }
         }
     }
@@ -328,9 +336,14 @@ impl DropElaborator {
     /// Marks a moved or destroyed local initialized again, used after an
     /// assignment writes a fresh value into it.
     pub fn reinitialize(&mut self, local: LocalId) {
-        for (_, entry) in self.entries.iter() {
-            if entry.place.local() == Some(local) && entry.state != OwnState::Initialized {
-                entry.state = OwnState::Initialized;
+        let len = self.entries.len();
+        for position in 0..len {
+            if let Some(entry) = self.entries.get_mut(Index::from_position(position)) {
+                if entry.place.local() == Some(local)
+                    && entry.state != OwnState::Initialized
+                {
+                    entry.state = OwnState::Initialized;
+                }
             }
         }
     }
@@ -400,23 +413,26 @@ impl DropElaborator {
             let Some(entry) = self.entries.get_mut(id) else {
                 break;
             };
-            link = entry.prev;
-            if entry.state != OwnState::Initialized {
+            // The entry is `Copy`: the snapshot ends the exclusive
+            // borrow before the sequence appends its actions.
+            let snapshot = *entry;
+            link = snapshot.prev;
+            if snapshot.state != OwnState::Initialized {
                 continue;
             }
-            if entry.borrow {
-                if let EntryPlace::Local { local } = entry.place {
+            entry.state = OwnState::Destroyed;
+            if snapshot.borrow {
+                if let EntryPlace::Local { local } = snapshot.place {
                     self.push_action(DropAction::EndBorrow { local });
                 }
             } else {
                 self.push_action(DropAction::Drop {
-                    place: entry.place,
+                    place: snapshot.place,
                 });
-                if let EntryPlace::Local { local } = entry.place {
+                if let EntryPlace::Local { local } = snapshot.place {
                     self.push_action(DropAction::StorageDead { local });
                 }
             }
-            entry.state = OwnState::Destroyed;
         }
         if let Some(scope) = self.scopes.get_mut(self.current) {
             scope.head = None;

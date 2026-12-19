@@ -217,6 +217,14 @@ pub struct List<T> {
     _marker: PhantomData<fn() -> T>,
 }
 
+impl<T> PartialEq for List<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.start == other.start && self.len == other.len
+    }
+}
+
+impl<T> Eq for List<T> {}
+
 impl<T> List<T> {
     /// Creates a list for `len` elements starting at position `start`.
     ///
@@ -739,6 +747,14 @@ impl<T> Drop for Arena<T> {
     }
 }
 
+impl<T: fmt::Debug> fmt::Debug for Arena<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(self.iter().map(|(_, value)| value))
+            .finish()
+    }
+}
+
 /// A run of bytes inside a [`Bytes`] arena.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Range {
@@ -880,6 +896,14 @@ impl Bytes {
 impl Default for Bytes {
     fn default() -> Self {
         Bytes::new()
+    }
+}
+
+impl fmt::Debug for Bytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(self.chunk_slices().map(|(_, chunk)| chunk))
+            .finish()
     }
 }
 

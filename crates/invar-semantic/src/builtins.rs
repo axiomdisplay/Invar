@@ -32,6 +32,10 @@
 //! folds the same hash, probes the table, and confirms a hit by
 //! comparing every segment string. Because the set is closed, the
 //! table is allocated once with spare slots and has no growth path.
+//! [`BuiltinRegistry::lookup_bare`] answers the prelude question of
+//! the same table from the spelling of one name alone: a single
+//! segment names the builtin whose registered path ends with it, so
+//! the builtin names are in scope without an import.
 //!
 //! # Data Structures
 //!
@@ -48,8 +52,8 @@
 //! separator. The hash is deterministic, so probe order never depends
 //! on interning order and identical paths always collide onto the same
 //! slot chain. Probing is linear, which keeps slot arithmetic simple
-//! and avoids a second hash function. With 17 registered paths in 64
-//! slots the load factor stays at 27 percent.
+//! and avoids a second hash function. With 20 registered paths in 64
+//! slots the load factor stays at 31 percent.
 //!
 //! # Memory Management
 //!
@@ -108,7 +112,10 @@ const BUILTIN_ROOTS: [&str; 2] = ["core", "std"];
 /// Each row pairs a canonical path with its identifier. The paths are
 /// the only builtin names that exist; everything else in the standard
 /// namespaces does not exist in 0.1 and imports of it fail resolution.
-const BUILTIN_PATHS: [(&str, BuiltinId); 17] = [
+/// The three `core::primitive` trap functions close the prelude: the
+/// consuming `unwrap`, `expect`, and formatting code raises its traps
+/// through them, and they never return.
+const BUILTIN_PATHS: [(&str, BuiltinId); 20] = [
     ("core::alloc::Allocator", BuiltinId::Allocator),
     ("core::alloc::Layout", BuiltinId::Layout),
     ("core::alloc::Allocation", BuiltinId::Allocation),
@@ -126,6 +133,9 @@ const BUILTIN_PATHS: [(&str, BuiltinId); 17] = [
     ("std::io::format_in", BuiltinId::FormatIn),
     ("std::sync::AtomicU64", BuiltinId::AtomicU64),
     ("std::sync::Ordering", BuiltinId::Ordering),
+    ("core::primitive::panic_none", BuiltinId::PanicNone),
+    ("core::primitive::panic_err", BuiltinId::PanicErr),
+    ("core::primitive::expect_failed", BuiltinId::ExpectFailed),
 ];
 
 /// Identifiers of types and values provided by the compiler itself.
@@ -174,6 +184,15 @@ pub enum BuiltinId {
     Ordering,
     /// The slice iterator of `core.iter`.
     SliceIter,
+    /// The never returning trap of `core.primitive` behind the
+    /// consuming `unwrap` of the prelude option.
+    PanicNone,
+    /// The never returning trap of `core.primitive` behind the
+    /// consuming `unwrap` of the prelude result.
+    PanicErr,
+    /// The never returning trap of `core.primitive` behind the
+    /// consuming `expect` of the prelude result.
+    ExpectFailed,
 }
 
 /// Builtin functions and methods, resolved by the type checker.
@@ -204,6 +223,14 @@ pub enum BuiltinFn {
     VecIter,
     /// `Vec::as_slice`.
     VecAsSlice,
+    /// Constructs a slice iterator from an array or slice reference.
+    /// The receiver is a reference to an array or a slice; the result
+    /// is a `SliceIter` of the element type.
+    SliceIterFromArray,
+    /// Advances one slice iterator. The receiver is an exclusive
+    /// reference to a `SliceIter`; the result is the prelude option of
+    /// a shared reference to one element.
+    SliceIterNext,
     /// `Box::new_in`.
     BoxNewIn,
     /// `String::from_str_in`.
@@ -253,8 +280,8 @@ const EMPTY_SLOT: u32 = u32::MAX;
 
 /// Number of slots in the probe table.
 ///
-/// The builtin set is closed and holds 17 paths, so a fixed table of
-/// 64 slots keeps the load factor at 27 percent without a growth
+/// The builtin set is closed and holds 20 paths, so a fixed table of
+/// 64 slots keeps the load factor at 31 percent without a growth
 /// path. The debug assertions of construction verify that at least one
 /// slot stays free, which keeps probing terminating.
 const TABLE_SLOTS: u32 = 64;
@@ -389,6 +416,30 @@ impl BuiltinRegistry {
             }
             slot = (slot + 1) & self.mask;
         }
+    }
+
+    /// Looks up a builtin by the spelling of one bare name.
+    ///
+    /// # How It Works
+    ///
+    /// Every registered path ends in a name that no other registered
+    /// path shares, so the last segment of the table rows is a key of
+    /// the set. A bare name such as `SystemAllocator` therefore names
+    /// the builtin whose canonical path is `core::alloc::SystemAllocator`,
+    /// which is the implicit prelude scope: the resolver consults this
+    /// query only after the import bindings and module items of the
+    /// module failed, so explicit names always shadow the builtins.
+    ///
+    /// # Returns
+    ///
+    /// The builtin the name spells, or `None` when no registered path
+    /// ends with the name.
+    #[must_use]
+    pub fn lookup_bare(&self, name: &str) -> Option<BuiltinId> {
+        BUILTIN_PATHS
+            .iter()
+            .find(|&&(path, _)| path.rsplit(SEPARATOR).next() == Some(name))
+            .map(|&(_, id)| id)
     }
 
     /// Looks up a builtin by its fully qualified path segments.
@@ -634,17 +685,28 @@ pub fn is_display_trait(id: BuiltinId) -> bool {
 
 /// Reports whether a builtin names a type or trait.
 ///
-/// Every builtin except the two functions can appear in type
-/// position, because trait names are used in bounds and `dyn` types.
+/// Every builtin except the functions can appear in type position,
+/// because trait names are used in bounds and `dyn` types.
 #[must_use]
 pub fn is_builtin_type(id: BuiltinId) -> bool {
     !is_builtin_function(id)
 }
 
 /// Reports whether a builtin names a function.
+///
+/// The printing and formatting functions of `std.io` and the never
+/// returning trap functions of `core.primitive` are the callable
+/// builtins of version 0.1.
 #[must_use]
 pub fn is_builtin_function(id: BuiltinId) -> bool {
-    matches!(id, BuiltinId::Println | BuiltinId::FormatIn)
+    matches!(
+        id,
+        BuiltinId::Println
+            | BuiltinId::FormatIn
+            | BuiltinId::PanicNone
+            | BuiltinId::PanicErr
+            | BuiltinId::ExpectFailed
+    )
 }
 
 // The interner field holds no diagnostic value; the count and slot

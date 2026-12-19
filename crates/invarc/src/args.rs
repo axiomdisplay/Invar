@@ -78,9 +78,9 @@ impl Command {
     #[must_use]
     pub fn files(&self) -> &[PathBuf] {
         match self {
-            Command::Check { files }
-            | Command::Run { files }
-            | Command::EmitLlvm { files, .. } => files,
+            Command::Check { files } | Command::Run { files } | Command::EmitLlvm { files, .. } => {
+                files
+            }
         }
     }
 }
@@ -237,9 +237,9 @@ pub fn parse(arguments: &[String]) -> Result<(Command, Options), UsageError> {
                 options.max_bytes = Some(parse_positive(&mut rest, argument)?);
             }
             "-o" => {
-                let value = rest.next().ok_or_else(|| {
-                    UsageError::new(format!("flag `{argument}` requires a path"))
-                })?;
+                let value = rest
+                    .next()
+                    .ok_or_else(|| UsageError::new(format!("flag `{argument}` requires a path")))?;
                 output = Some(PathBuf::from(value));
             }
             _ => {
@@ -399,8 +399,8 @@ mod tests {
     /// Numeric flags reject zero and malformed values.
     #[test]
     fn numeric_flags_are_validated() {
-        let error = parse(&args(&["run", "main.iv", "--frame-limit", "0"]))
-            .expect_err("zero is rejected");
+        let error =
+            parse(&args(&["run", "main.iv", "--frame-limit", "0"])).expect_err("zero is rejected");
         assert!(error.message.contains("positive"));
         let error = parse(&args(&["run", "main.iv", "--step-budget", "many"]))
             .expect_err("text is rejected");
@@ -422,8 +422,7 @@ mod tests {
     /// The `-o` flag is rejected for commands that cannot use it.
     #[test]
     fn output_flag_is_rejected_for_other_commands() {
-        let error =
-            parse(&args(&["run", "main.iv", "-o", "out.ll"])).expect_err("o is rejected");
+        let error = parse(&args(&["run", "main.iv", "-o", "out.ll"])).expect_err("o is rejected");
         assert!(error.message.contains("emit-llvm"));
     }
 
