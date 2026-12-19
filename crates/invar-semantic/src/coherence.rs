@@ -24,10 +24,13 @@
 //! [`ImplRecord`]: the resolved trait, the lowered self type, and the
 //! method definitions of the block. Records are appended through
 //! [`ImplTable::register`], which applies the coherence rules before
-//! storing. Lookups compare the queried self type structurally with
-//! [`crate::types::ty_eq`], so two structurally equal types share
-//! implementations even when their type identifiers were built from
-//! different arenas positions of argument lists.
+//! storing. Inherent lookups compare the queried self type with the
+//! registered self type: the shapes must agree structurally with
+//! [`crate::types::ty_eq`], and a type parameter argument of the
+//! registered self type matches any argument of the query, so a
+//! generic implementation serves every instantiation of its self
+//! type. Trait lookups compare with full structural equality, so a
+//! trait implementation serves exactly the self type it declared.
 //!
 //! Records are stored in declaration order. Lookup is a linear scan,
 //! which is deliberate: implementation counts are small in Invar
@@ -390,6 +393,11 @@ impl ImplTable {
 
     /// Finds an inherent method of a self type by name.
     ///
+    /// The registered self type of an inherent implementation may be
+    /// generic: its type parameter arguments match any argument of the
+    /// queried self type, so one generic implementation serves every
+    /// instantiation. Every other argument compares structurally.
+    ///
     /// # Performance
     ///
     /// Linear in the number of stored records and methods.
@@ -401,7 +409,7 @@ impl ImplTable {
         name: Symbol,
     ) -> Option<(DefId, ReceiverForm)> {
         for (_, record) in self.records.iter() {
-            if record.trait_id.is_none() && ty_eq(record.self_ty, self_ty, arena) {
+            if record.trait_id.is_none() && inherent_self_matches(record.self_ty, self_ty, arena) {
                 for (_, method) in self.methods.iter_list(record.methods) {
                     if method.name == name {
                         return Some((method.def, method.receiver));
@@ -411,6 +419,37 @@ impl ImplTable {
         }
         None
     }
+}
+
+/// Whether the registered self type of an inherent implementation
+/// matches one queried receiver type.
+///
+/// A type parameter argument of the registered type matches any
+/// argument of the query, so `impl<T> Option<T>` serves `Option<i32>`;
+/// every other argument compares structurally with [`ty_eq`].
+fn inherent_self_matches(registered: TyId, query: TyId, arena: &TyArena) -> bool {
+    if ty_eq(registered, query, arena) {
+        return true;
+    }
+    let (Some(Ty::Adt { adt: declared, args: declared_args }), Some(Ty::Adt { adt: found, args: found_args })) =
+        (arena.get(registered), arena.get(query))
+    else {
+        return false;
+    };
+    if declared != found || declared_args.len() != found_args.len() {
+        return false;
+    }
+    for ((_, declared_arg), (_, found_arg)) in arena
+        .iter_list(*declared_args)
+        .zip(arena.iter_list(*found_args))
+    {
+        if !matches!(arena.get(*declared_arg), Some(Ty::Param(_)))
+            && !ty_eq(*declared_arg, *found_arg, arena)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 impl Default for ImplTable {

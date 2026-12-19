@@ -203,6 +203,12 @@ pub fn collect_regions(ty: TyId, arena: &TyArena, sink: &mut impl FnMut(RegionId
                 collect_regions(*arg, arena, sink);
             }
         }
+        Ty::FnPtr { params, result } => {
+            for (_, param) in arena.iter_list(*params) {
+                collect_regions(*param, arena, sink);
+            }
+            collect_regions(*result, arena, sink);
+        }
         Ty::Bool
         | Ty::Char
         | Ty::Byte

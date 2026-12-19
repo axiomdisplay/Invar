@@ -8,6 +8,8 @@
 
 module core.option;
 
+use core::result::Result;
+
 pub enum Option<T> {
     Some(T),
     None,
@@ -32,6 +34,13 @@ impl<T> Option<T> {
         match self {
             Option::Some(value) => value,
             Option::None => core::primitive::panic_none(),
+        }
+    }
+
+    pub fn ok_or<E>(self, error: E) -> Result<T, E> {
+        match self {
+            Option::Some(value) => Result::Ok(value),
+            Option::None => Result::Err(error),
         }
     }
 }

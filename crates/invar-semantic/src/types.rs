@@ -370,6 +370,19 @@ pub enum Ty {
         /// Definition of the function.
         def: DefId,
     },
+    /// A function pointer type: the parameter types in declaration
+    /// order followed by the result type, backed by the identifier
+    /// arena of the interning arena.
+    ///
+    /// A value of this type is a function reference: it names one
+    /// monomorphic item, so values of the type are `Copy`.
+    FnPtr {
+        /// The parameter types, backed by the identifier arena of the
+        /// interning arena.
+        params: List<TyId>,
+        /// The result type.
+        result: TyId,
+    },
     /// A type parameter during generic checking.
     Param(u32),
     /// A type inference hole.
@@ -548,6 +561,17 @@ impl TyArena {
         })
     }
 
+    /// Interns a function pointer type from parameter identifiers and
+    /// the result identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArenaError`] when arena capacity is exhausted.
+    pub fn fn_ptr(&mut self, params: &[TyId], result: TyId) -> Result<TyId, ArenaError> {
+        let list = self.push_list(params)?;
+        self.intern(Ty::FnPtr { params: list, result })
+    }
+
     /// Returns the type of an identifier.
     #[must_use]
     pub fn get(&self, id: TyId) -> Option<&Ty> {
@@ -667,6 +691,10 @@ impl TyArena {
                 self.hash_mix_list(hash, *args);
             }
             Ty::Fn { def } => mix_u64(hash, u64::from(def.position())),
+            Ty::FnPtr { params, result } => {
+                self.hash_mix_list(hash, *params);
+                mix_index(hash, *result);
+            }
             Ty::Param(index) | Ty::Infer(index) => mix_u64(hash, u64::from(*index)),
             Ty::Int(kind) => mix_byte(hash, int_discriminant(*kind)),
             Ty::Float(kind) => mix_byte(hash, float_discriminant(*kind)),
@@ -737,6 +765,16 @@ impl TyArena {
                 },
             ) => a == b && self.lists_eq(*aa, *ba),
             (Ty::Fn { def: a }, Ty::Fn { def: b }) => a == b,
+            (
+                Ty::FnPtr {
+                    params: a_params,
+                    result: a_result,
+                },
+                Ty::FnPtr {
+                    params: b_params,
+                    result: b_result,
+                },
+            ) => self.lists_eq(*a_params, *b_params) && a_result == b_result,
             (Ty::Param(a) | Ty::Infer(a), Ty::Param(b) | Ty::Infer(b)) => a == b,
             _ => false,
         }
@@ -856,6 +894,16 @@ pub fn ty_eq(a: TyId, b: TyId, arena: &TyArena) -> bool {
             },
         ) => at == bt && args_eq(*xa, *xb, arena),
         (Ty::Fn { def: a }, Ty::Fn { def: b }) => a == b,
+        (
+            Ty::FnPtr {
+                params: a_params,
+                result: a_result,
+            },
+            Ty::FnPtr {
+                params: b_params,
+                result: b_result,
+            },
+        ) => args_eq(*a_params, *b_params, arena) && ty_eq(*a_result, *b_result, arena),
         (Ty::Param(a) | Ty::Infer(a), Ty::Param(b) | Ty::Infer(b)) => a == b,
         _ => false,
     }
@@ -1308,7 +1356,8 @@ pub fn is_copy(ty: TyId, arena: &TyArena, table: &CopyTable) -> bool {
         | Ty::Int(_)
         | Ty::Float(_)
         | Ty::Error
-        | Ty::Fn { .. } => true,
+        | Ty::Fn { .. }
+        | Ty::FnPtr { .. } => true,
         Ty::Slice(element) | Ty::Array { element, .. } => is_copy(*element, arena, table),
         Ty::Ref { mutable, inner, .. } => !*mutable && is_copy(*inner, arena, table),
         Ty::Tuple(elements) => arena
@@ -1419,6 +1468,17 @@ pub fn render_ty(
             render_args(arena, *args, interner, program, out)
         }
         Ty::Fn { def } => write!(out, "fn {}", def_name(*def, program, interner)),
+        Ty::FnPtr { params, result } => {
+            write!(out, "fn(")?;
+            for (ordinal, (_, param)) in arena.iter_list(*params).enumerate() {
+                if ordinal > 0 {
+                    write!(out, ", ")?;
+                }
+                render_ty(*param, arena, interner, program, out)?;
+            }
+            write!(out, ") -> ")?;
+            render_ty(*result, arena, interner, program, out)
+        }
         Ty::Param(index) => write!(out, "T{index}"),
         Ty::Infer(index) => write!(out, "_{index}"),
     }
@@ -1509,6 +1569,7 @@ const fn ty_discriminant(ty: &Ty) -> u8 {
         Ty::Builtin { .. } => 13,
         Ty::Dyn { .. } => 14,
         Ty::Fn { .. } => 15,
+        Ty::FnPtr { .. } => 19,
         Ty::Param(_) => 16,
         Ty::Infer(_) => 17,
         Ty::Error => 18,
@@ -1698,6 +1759,37 @@ mod tests {
         assert!(!ty_eq(t1, t3, &arena));
         assert!(ty_eq(i32_ty, i32_ty, &arena));
         assert!(!ty_eq(i32_ty, bool_ty, &arena));
+    }
+
+    /// Function pointer types canonicalize and compare structurally.
+    #[test]
+    fn fn_pointer_types_canonicalize() {
+        let mut arena = TyArena::new().expect("arena builds");
+        let i32_ty = arena.intern(Ty::Int(IntTy::I32)).expect("interns");
+        let bool_ty = arena.intern(Ty::Bool).expect("interns");
+        let first = arena.fn_ptr(&[i32_ty], bool_ty).expect("interns");
+        let second = arena.fn_ptr(&[i32_ty], bool_ty).expect("interns");
+        assert_eq!(first, second);
+        let other_result = arena.fn_ptr(&[i32_ty], i32_ty).expect("interns");
+        assert_ne!(first, other_result);
+        let other_param = arena.fn_ptr(&[bool_ty], bool_ty).expect("interns");
+        assert_ne!(first, other_param);
+        assert!(!ty_eq(first, other_result, &arena));
+        // A function pointer is a `Copy` function value.
+        let table = CopyTable::new();
+        assert!(is_copy(first, &arena, &table));
+        // Rendering spells the source form of the type.
+        let interner = Interner::new();
+        let program = Program::new().expect("program builds");
+        let mut out = String::new();
+        render_ty(first, &arena, &interner, &program, &mut out).expect("renders");
+        assert_eq!(out, "fn(i32) -> bool");
+        out.clear();
+        let unit = arena.intern(Ty::Unit).expect("interns");
+        let unit_result = arena.fn_ptr(&[i32_ty, bool_ty], unit).expect("interns");
+        render_ty(unit_result, &arena, &interner, &program, &mut out)
+            .expect("renders");
+        assert_eq!(out, "fn(i32, bool) -> ()");
     }
 
     /// Copy analysis classifies every structural form.

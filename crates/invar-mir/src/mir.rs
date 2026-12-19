@@ -208,6 +208,10 @@ pub enum Const {
     /// to literal values when the view can provide them and forwards the
     /// slot identifier otherwise.
     ConstRef(u32),
+    /// A function reference value. The payload is the monomorphized
+    /// function identifier of the module that the value names; the
+    /// identifier is a callable item, so the value is `Copy`.
+    FnRef(u32),
     /// The unit value.
     Unit,
 }
@@ -406,6 +410,11 @@ pub enum Rvalue {
 pub enum CalleeMir {
     /// A monomorphized function of this module.
     Mono(MonoFnId),
+    /// An indirect call through a function value operand. The operand
+    /// evaluates to a function reference value that names the
+    /// monomorphized callee; a parameter of a function pointer type
+    /// carries such a value at runtime.
+    FnRef(Operand),
     /// A builtin function or intrinsic, resolved by name.
     Builtin(BuiltinFn),
     /// An intrinsic op with its operand types resolved at lowering.

@@ -136,7 +136,10 @@
 //!   rules 411 and 440 are still exercised through the published
 //!   signature checker of `lifetimes.rs` while source programs of the
 //!   test suite use elided lifetimes only.
-//! * Function pointer types lower to the error type.
+//! * Function pointer types name a monomorphic item per value: a
+//!   generic function item used as a value reaches lowering, which
+//!   reports it with its own code, and the pointer type carries no
+//!   region of its own.
 //! * Method resolution follows a fixed order: the builtin container
 //!   table, the intrinsic table of the primitives and the prelude
 //!   option and result, then the implementation table, so a user
@@ -369,6 +372,10 @@ pub enum TypedExprKind {
     Local(u32),
     /// A reference to one module constant by table position.
     ConstRef(u32),
+    /// A function item value: the path names a function definition,
+    /// and the expression carries the item type of that definition.
+    /// The value is a monomorphic item reference, so it is `Copy`.
+    FnVal(DefId),
     /// A constructor call of one enum variant.
     VariantCtor {
         /// The enum definition.
@@ -3073,12 +3080,53 @@ impl<'a, 'p> Checker<'a, 'p> {
                     })
                     .map_err(|_| Reported)
             }
-            TypeKind::Fn { .. } => {
-                // Function pointer types lower to the error type: the
-                // prelude uses one in a signature, and the error type
-                // unifies with every constraint, so the signature and
-                // the calls through it stay checkable.
-                Ok(self.error_ty)
+            TypeKind::Fn {
+                params: fn_params,
+                result,
+            } => {
+                // A function pointer type lowers to its parameter
+                // types and result type; an omitted result is unit.
+                // The children share the region position of the
+                // enclosing type, mirroring the tuple rule.
+                let mut ids = [TyId::from_position(0); MAX_PARAMS];
+                let mut count = 0usize;
+                for (element, _) in ast.types.iter_list(fn_params) {
+                    if count == ids.len() {
+                        self.report(
+                            499,
+                            type_node.span,
+                            format_args!("a function type exceeds the modeled parameter bound"),
+                        );
+                        return Err(Reported);
+                    }
+                    ids[count] = self.lower_type(
+                        element,
+                        file,
+                        module,
+                        params,
+                        lifetimes,
+                        position,
+                        facts,
+                        fresh,
+                    )?;
+                    count += 1;
+                }
+                let result_ty = match result {
+                    Some(node) => self.lower_type(
+                        node,
+                        file,
+                        module,
+                        params,
+                        lifetimes,
+                        position,
+                        facts,
+                        fresh,
+                    )?,
+                    None => self.arena.intern(Ty::Unit).map_err(|_| Reported)?,
+                };
+                self.arena
+                    .fn_ptr(&ids[..count], result_ty)
+                    .map_err(|_| Reported)
             }
         }
     }
@@ -3616,6 +3664,16 @@ impl<'a, 'p> Checker<'a, 'p> {
             self.body.vars[hole].resolved = Some(expected);
             return expected;
         }
+        // A function item value coerces into the function pointer
+        // type whose signature it matches; the item itself carries no
+        // type arguments, so the definition must be monomorphic.
+        if let (Some(Ty::FnPtr { params, result }), Some(Ty::Fn { def })) =
+            (self.arena.get(expected), self.arena.get(found))
+        {
+            if self.fn_item_matches(*def, *params, *result) {
+                return expected;
+            }
+        }
         let mut pairs = [(TyId::from_position(0), TyId::from_position(0)); 8];
         if let Some(count) = self.unify_children(expected, found, &mut pairs) {
             // Structural pairs unify through their children; a child
@@ -3634,6 +3692,37 @@ impl<'a, 'p> Checker<'a, 'p> {
         }
         self.type_mismatch(code, span, expected, found);
         self.error_ty
+    }
+
+    /// Whether one function item value fits a function pointer type.
+    ///
+    /// # How It Works
+    ///
+    /// The signature of the item definition pairs with the parameter
+    /// types of the pointer type in declaration order, followed by the
+    /// result types. An error component of the pointer type stands for
+    /// an unresolved part of an earlier diagnostic, so it accepts any
+    /// component of the signature, mirroring the leniency of
+    /// [`Self::unify`] towards the error type.
+    fn fn_item_matches(&self, def: DefId, params: List<TyId>, result: TyId) -> bool {
+        let mut declared = self.sigs.iter_params(def);
+        for (_, param) in self.arena.iter_list(params) {
+            let Some(actual) = declared.next() else {
+                return false;
+            };
+            if !matches!(self.arena.get(*param), Some(Ty::Error))
+                && !ty_eq(*param, actual, &self.arena)
+            {
+                return false;
+            }
+        }
+        if declared.next().is_some() {
+            return false;
+        }
+        let Some(sig_result) = self.sigs.sig(def).map(|sig| sig.result) else {
+            return false;
+        };
+        matches!(self.arena.get(result), Some(Ty::Error)) || ty_eq(result, sig_result, &self.arena)
     }
 
     /// Collects the child pairs of two structurally equal types.
@@ -3837,6 +3926,21 @@ impl<'a, 'p> Checker<'a, 'p> {
                         break;
                     }
                     buffer[count] = *arg;
+                    count += 1;
+                }
+                count
+            }
+            Ty::FnPtr { params, result } => {
+                let mut count = 0usize;
+                for (_, param) in self.arena.iter_list(*params) {
+                    if count == buffer.len() {
+                        break;
+                    }
+                    buffer[count] = *param;
+                    count += 1;
+                }
+                if count < buffer.len() {
+                    buffer[count] = *result;
                     count += 1;
                 }
                 count
@@ -4046,11 +4150,12 @@ impl<'a, 'p> Checker<'a, 'p> {
     ///
     /// A single segment binds to the innermost local of that name and
     /// shadows every item. Otherwise the resolver decides: a constant
-    /// becomes a constant reference, a unit enum variant becomes a
-    /// variant constructor whose enum arguments are inference holes,
-    /// and a name that resolves to nothing is unknown in the body.
-    /// Payloaded variants, functions, and builtins are poisoned until
-    /// the expression pass extends this slice.
+    /// becomes a constant reference, a function becomes a function
+    /// item value, a unit enum variant becomes a variant constructor
+    /// whose enum arguments are inference holes, and a name that
+    /// resolves to nothing is unknown in the body. Payloaded variants
+    /// and builtins are poisoned until the expression pass extends
+    /// this slice.
     ///
     /// # Panics
     ///
@@ -4109,9 +4214,10 @@ impl<'a, 'p> Checker<'a, 'p> {
 
     /// Checks a path expression that resolved to a module item.
     ///
-    /// A constant becomes a reference to its table row; every other
-    /// item form is poisoned until the expression pass extends this
-    /// slice.
+    /// A constant becomes a reference to its table row; a function
+    /// definition becomes a function item value of the item type of
+    /// that definition. Every other item form is poisoned until the
+    /// expression pass extends this slice.
     fn check_item_path(&mut self, def: DefId, span: Span) -> TypedExprId {
         let Some(data) = self.program.def(def) else {
             return self.poison_expr(span);
@@ -4130,6 +4236,16 @@ impl<'a, 'p> Checker<'a, 'p> {
                     .get(Index::<TyId>::from_position(row))
                     .map_or(self.error_ty, |ty| *ty);
                 self.push_expr(TypedExprKind::ConstRef(row), ty, span)
+            }
+            DefKind::Fn { .. } => {
+                // The path names a function in value position: the
+                // expression is the function item value, and its type
+                // is the item type of the definition.
+                let ty = self
+                    .arena
+                    .intern(Ty::Fn { def })
+                    .unwrap_or(self.error_ty);
+                self.push_expr(TypedExprKind::FnVal(def), ty, span)
             }
             _ => self.poison_expr(span),
         }
@@ -6002,9 +6118,7 @@ impl<'a, 'p> Checker<'a, 'p> {
         annotation: Option<TypeId>,
         value: ExprId,
         span: Span,
-    ) -> Result<TypedStmtId, ()> {
-        let value_id = self.check_expr(value);
-        let value_span = self
+    ) -> Result<TypedStmtId, ()> {        let value_id = self.check_expr(value);        let value_span = self
             .body
             .tree()
             .exprs
@@ -6035,8 +6149,7 @@ impl<'a, 'p> Checker<'a, 'p> {
             );
         }
         let pat_id = self.check_pat(pattern, ty, mutable);
-        let local = self.first_bound_local(pat_id);
-        self.settle_value(value, value_id);
+        let local = self.first_bound_local(pat_id);        self.settle_value(value, value_id);
         self.push_stmt(TypedStmt::Let { local, pattern: pat_id, value: value_id }, span)
     }
 
@@ -6390,10 +6503,10 @@ impl<'a, 'p> Checker<'a, 'p> {
         let Some(count) = self.path_symbols(self.body.tree(), node.segments, &mut buffer) else {
             return self.poison_expr(span);
         };
-        if count == 1 && self.lookup_local(buffer[0]).is_some() {
-            // A local binding shadows every item and never calls.
-            self.report(441, span, format_args!("the path does not name a function"));
-            return self.poison_expr(span);
+        if count == 1 && let Some(local) = self.lookup_local(buffer[0]) {
+            // A local binding shadows every item; a local of a
+            // function type is callable, every other local is not.
+            return self.check_local_callee(local, args, span);
         }
         let module = self.body.module;
         let resolution = resolve_path(
@@ -6444,6 +6557,117 @@ impl<'a, 'p> Checker<'a, 'p> {
                 self.poison_expr(span)
             }
         }
+    }
+
+    /// Checks one call through a local of the active body.
+    ///
+    /// # How It Works
+    ///
+    /// The local names a function value: either a local of a function
+    /// pointer type, whose declared parameter and result types drive
+    /// the argument checking, or a local of the item type of one
+    /// function definition, whose signature drives them. The callee
+    /// node carries the local path expression as the function value,
+    /// and the result type is the result type of the function value.
+    /// Every other local type records rule 441.
+    ///
+    /// # Errors
+    ///
+    /// Records rule 402 for an arity or argument mismatch and rule 499
+    /// when the call exceeds the modeled argument bound.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the active body carries no parsed tree.
+    fn check_local_callee(&mut self, local: u32, args: List<ast::Expr>, span: Span) -> TypedExprId {
+        let local_ty = self
+            .body
+            .locals
+            .get(Index::<LocalDecl>::from_position(local))
+            .map_or(self.error_ty, |decl| decl.ty);
+        let mut params = [self.error_ty; MAX_PARAMS];
+        let mut param_count = 0usize;
+        let result = match self.arena.get(local_ty) {
+            Some(Ty::FnPtr { params: list, result }) => {
+                for (_, param) in self.arena.iter_list(*list) {
+                    if param_count == params.len() {
+                        break;
+                    }
+                    params[param_count] = *param;
+                    param_count += 1;
+                }
+                *result
+            }
+            Some(Ty::Fn { def }) => {
+                let def = *def;
+                for ty in self.sigs.iter_params(def) {
+                    if param_count == params.len() {
+                        break;
+                    }
+                    params[param_count] = ty;
+                    param_count += 1;
+                }
+                self.sigs.sig(def).map_or(self.error_ty, |sig| sig.result)
+            }
+            _ => {
+                self.report(441, span, format_args!("the path does not name a function"));
+                return self.poison_expr(span);
+            }
+        };
+        let (sources, source_count) = self.call_sources(args, span);
+        if source_count != param_count {
+            let plural = if param_count == 1 { "" } else { "s" };
+            self.report(
+                402,
+                span,
+                format_args!(
+                    "the function expects {} argument{}, found {}",
+                    param_count,
+                    plural,
+                    source_count
+                ),
+            );
+        }
+        let mut arg_ids = [TypedExprId::from_position(0); MAX_ARGS];
+        for position in 0..source_count {
+            let arg = sources[position];
+            let id = self.check_expr(arg);
+            arg_ids[position] = id;
+            let arg_span = self
+                .body
+                .tree()
+                .exprs
+                .get(arg)
+                .map_or(span, |node| node.span);
+            if position < param_count {
+                let param = params[position];
+                let ty = self.typed_ty(id);
+                self.unify(param, ty, arg_span, 402);
+                // A generic body passes its opaque parameters along;
+                // the instantiation decides the transfer, so the move
+                // rule applies only to concrete argument types.
+                if !matches!(self.arena.get(ty), Some(Ty::Param(_))) {
+                    self.check_move_argument(id, param, arg_span);
+                }
+            } else {
+                self.default_holes(self.typed_ty(id), arg_span);
+            }
+            self.settle_value(arg, id);
+        }
+        // The function value of the call is the local path itself.
+        let value = self.push_expr(TypedExprKind::Local(local), local_ty, span);
+        let Some(run) = self.expr_id_run(&arg_ids[..source_count], span) else {
+            return self.poison_expr(span);
+        };
+        self.push_expr(
+            TypedExprKind::Call {
+                callee: FnCallee::FnValue(value),
+                args: run,
+                ty: result,
+            },
+            result,
+            span,
+        )
     }
 
     /// Checks one call of a resolved function definition.
@@ -6636,6 +6860,48 @@ impl<'a, 'p> Checker<'a, 'p> {
             self.record_subst(index, bound, subst, span);
             return;
         }
+        // A function item argument of a function pointer parameter
+        // records its signature: every parameter leaf of the pointer
+        // pairs with the parameter type of the item, and the result
+        // leaves pair with the result type of the item.
+        if let (Some(Ty::FnPtr { params, result }), Some(Ty::Fn { def })) =
+            (self.arena.get(param), self.arena.get(arg))
+        {
+            let (params, result, def) = (*params, *result, *def);
+            let mut item_params = [self.error_ty; MAX_PARAMS];
+            let mut item_count = 0usize;
+            for ty in self.sigs.iter_params(def) {
+                if item_count == item_params.len() {
+                    break;
+                }
+                item_params[item_count] = ty;
+                item_count += 1;
+            }
+            let mut pointer_params = [self.error_ty; MAX_PARAMS];
+            let mut pointer_count = 0usize;
+            for (_, ty) in self.arena.iter_list(params) {
+                if pointer_count == pointer_params.len() {
+                    break;
+                }
+                pointer_params[pointer_count] = *ty;
+                pointer_count += 1;
+            }
+            if item_count != pointer_count {
+                // The enclosing unification reports the mismatch.
+                return;
+            }
+            for position in 0..pointer_count {
+                self.collect_subst(
+                    pointer_params[position],
+                    item_params[position],
+                    subst,
+                    span,
+                );
+            }
+            let item_result = self.sigs.sig(def).map_or(self.error_ty, |sig| sig.result);
+            self.collect_subst(result, item_result, subst, span);
+            return;
+        }
         let mut param_children = [TyId::from_position(0); 8];
         let mut arg_children = [TyId::from_position(0); 8];
         let param_count = self.hole_children(param, &mut param_children);
@@ -6724,6 +6990,30 @@ impl<'a, 'p> Checker<'a, 'p> {
                 }
                 None => ty,
             },
+            Ty::FnPtr { params, result } => {
+                let replaced = self.substitute_type(result, subst);
+                match self.substitute_list(params, subst) {
+                    Some(list) => self
+                        .arena
+                        .intern(Ty::FnPtr {
+                            params: list,
+                            result: replaced,
+                        })
+                        .unwrap_or(self.error_ty),
+                    None => {
+                        if replaced == result {
+                            ty
+                        } else {
+                            self.arena
+                                .intern(Ty::FnPtr {
+                                    params,
+                                    result: replaced,
+                                })
+                                .unwrap_or(self.error_ty)
+                        }
+                    }
+                }
+            }
             Ty::Builtin { id, region, args } => match self.substitute_list(args, subst) {
                 Some(list) => self
                     .arena
@@ -9103,10 +9393,7 @@ impl<'a, 'p> Checker<'a, 'p> {
     /// # Panics
     ///
     /// Panics when the active body carries no parsed tree.
-    fn check_loop(&mut self, block: BlockId, span: Span) -> TypedExprId {
-        let opened = self.push_loop(true, span);
-        let checked = self.check_block(block, None);
-        let ctx = if opened { self.pop_loop() } else { None };
+    fn check_loop(&mut self, block: BlockId, span: Span) -> TypedExprId {        let opened = self.push_loop(true, span);        let checked = self.check_block(block, None);        let ctx = if opened { self.pop_loop() } else { None };
         let Ok(block_id) = checked else {
             return self.poison_expr(span);
         };
@@ -9511,8 +9798,7 @@ impl<'a, 'p> Checker<'a, 'p> {
     /// # Panics
     ///
     /// Panics when the active body carries no parsed tree.
-    fn check_break(&mut self, value: Option<ExprId>, span: Span) -> TypedExprId {
-        let never = self.arena.intern(Ty::Never).unwrap_or(self.error_ty);
+    fn check_break(&mut self, value: Option<ExprId>, span: Span) -> TypedExprId {        let never = self.arena.intern(Ty::Never).unwrap_or(self.error_ty);
         if self.body.loop_count == 0 {
             self.report(441, span, format_args!("the break names no enclosing loop"));
             if let Some(value) = value {

@@ -1269,10 +1269,16 @@ impl Walker<'_, '_> {
         list: List<TypedStmtId>,
         offset: u32,
     ) -> Result<TypedStmtId, Reported> {
-        let Some(start) = self.run_start(list.len(), offset, "statement")? else {
+        if offset >= list.len() {
+            return Err(self.fail(
+                CODE_INTERNAL,
+                format_args!("statement run position {offset} is out of range"),
+            ));
+        }
+        let Some(start) = list.start_position() else {
             return Err(self.fail(CODE_INTERNAL, format_args!("statement run overflow")));
         };
-        let Some(position) = start.checked_add(offset) else {
+        let Some(position) = start.position().checked_add(offset) else {
             return Err(self.fail(CODE_INTERNAL, format_args!("statement run overflow")));
         };
         match self
@@ -1290,10 +1296,16 @@ impl Walker<'_, '_> {
 
     /// The expression identifier at one position of an argument run.
     fn expr_at(&mut self, list: List<TypedExprId>, offset: u32) -> Result<TypedExprId, Reported> {
-        let Some(start) = self.run_start(list.len(), offset, "expression")? else {
+        if offset >= list.len() {
+            return Err(self.fail(
+                CODE_INTERNAL,
+                format_args!("expression run position {offset} is out of range"),
+            ));
+        }
+        let Some(start) = list.start_position() else {
             return Err(self.fail(CODE_INTERNAL, format_args!("expression run overflow")));
         };
-        let Some(position) = start.checked_add(offset) else {
+        let Some(position) = start.position().checked_add(offset) else {
             return Err(self.fail(CODE_INTERNAL, format_args!("expression run overflow")));
         };
         match self
@@ -1311,10 +1323,16 @@ impl Walker<'_, '_> {
 
     /// The arm identifier at one position of an arm run.
     fn arm_at(&mut self, list: List<TypedArmId>, offset: u32) -> Result<TypedArmId, Reported> {
-        let Some(start) = self.run_start(list.len(), offset, "arm")? else {
+        if offset >= list.len() {
+            return Err(self.fail(
+                CODE_INTERNAL,
+                format_args!("arm run position {offset} is out of range"),
+            ));
+        }
+        let Some(start) = list.start_position() else {
             return Err(self.fail(CODE_INTERNAL, format_args!("arm run overflow")));
         };
-        let Some(position) = start.checked_add(offset) else {
+        let Some(position) = start.position().checked_add(offset) else {
             return Err(self.fail(CODE_INTERNAL, format_args!("arm run overflow")));
         };
         match self
@@ -1332,10 +1350,16 @@ impl Walker<'_, '_> {
 
     /// The pattern identifier at one position of a pattern run.
     fn pat_at(&mut self, list: List<TypedPatId>, offset: u32) -> Result<TypedPatId, Reported> {
-        let Some(start) = self.run_start(list.len(), offset, "pattern")? else {
+        if offset >= list.len() {
+            return Err(self.fail(
+                CODE_INTERNAL,
+                format_args!("pattern run position {offset} is out of range"),
+            ));
+        }
+        let Some(start) = list.start_position() else {
             return Err(self.fail(CODE_INTERNAL, format_args!("pattern run overflow")));
         };
-        let Some(position) = start.checked_add(offset) else {
+        let Some(position) = start.position().checked_add(offset) else {
             return Err(self.fail(CODE_INTERNAL, format_args!("pattern run overflow")));
         };
         match self
@@ -1357,10 +1381,16 @@ impl Walker<'_, '_> {
         list: List<TypedPatFieldId>,
         offset: u32,
     ) -> Result<TypedPatFieldId, Reported> {
-        let Some(start) = self.run_start(list.len(), offset, "pattern field")? else {
+        if offset >= list.len() {
+            return Err(self.fail(
+                CODE_INTERNAL,
+                format_args!("pattern field run position {offset} is out of range"),
+            ));
+        }
+        let Some(start) = list.start_position() else {
             return Err(self.fail(CODE_INTERNAL, format_args!("pattern field run overflow")));
         };
-        let Some(position) = start.checked_add(offset) else {
+        let Some(position) = start.position().checked_add(offset) else {
             return Err(self.fail(CODE_INTERNAL, format_args!("pattern field run overflow")));
         };
         match self
@@ -1382,10 +1412,16 @@ impl Walker<'_, '_> {
         list: List<(u32, TypedExprId)>,
         offset: u32,
     ) -> Result<(u32, TypedExprId), Reported> {
-        let Some(start) = self.run_start(list.len(), offset, "field pair")? else {
+        if offset >= list.len() {
+            return Err(self.fail(
+                CODE_INTERNAL,
+                format_args!("field pair run position {offset} is out of range"),
+            ));
+        }
+        let Some(start) = list.start_position() else {
             return Err(self.fail(CODE_INTERNAL, format_args!("field pair run overflow")));
         };
-        let Some(position) = start.checked_add(offset) else {
+        let Some(position) = start.position().checked_add(offset) else {
             return Err(self.fail(CODE_INTERNAL, format_args!("field pair run overflow")));
         };
         match self
@@ -1398,21 +1434,6 @@ impl Walker<'_, '_> {
                 CODE_INTERNAL,
                 format_args!("field pair run position {offset} is unreadable"),
             )),
-        }
-    }
-
-    /// The start position of one identifier run, guarded by its length.
-    fn run_start(&mut self, len: u32, offset: u32, name: &str) -> Result<Option<u32>, Reported> {
-        if offset >= len {
-            return Err(self.fail(
-                CODE_INTERNAL,
-                format_args!("{name} run position {offset} is out of range"),
-            ));
-        }
-        match List::<u32>::from_positions(Index::<u32>::from_position(0), len).start_position() {
-            // The helper only computes the start; the caller resolves
-            // the element through the dedicated identifier arena.
-            _ => Ok(None),
         }
     }
 
@@ -1873,6 +1894,12 @@ impl Walker<'_, '_> {
                 self.read_place(place)
             }
             TypedExprKind::ConstRef(position) => self.const_operand(position, ty),
+            TypedExprKind::FnVal(def) => {
+                // The path names a function item: the value is the
+                // function reference of the monomorphized definition.
+                let mono = self.fn_value_mono(def.position())?;
+                Ok(Operand::Const(Const::FnRef(mono)))
+            }
             TypedExprKind::VariantCtor {
                 adt, index, args, ..
             } => {
@@ -2772,10 +2799,36 @@ impl Walker<'_, '_> {
                 let mir_callee = self.resolve_def_callee(def.position(), &actuals[..actual_count], span)?;
                 self.finish_call(mir_callee, &operands, ty, span)
             }
-            FnCallee::FnValue(_) => Err(self.fail(
-                CODE_EXPRESSION,
-                format_args!("function values are not callable in this version"),
-            )),
+            FnCallee::FnValue(expr) => {
+                let value_ty = self.expr_ty(expr)?;
+                let fn_ty = self.sub(value_ty)?;
+                let mut operands = Vec::new();
+                for offset in 0..args.len() {
+                    let id = self.expr_at(args, offset)?;
+                    operands.push(self.lower_expr(id)?);
+                }
+                match self.driver.view.ty_kind(fn_ty) {
+                    // The function value names one monomorphic item:
+                    // the call goes straight to the resolved function.
+                    Some(Ty::Fn { def }) => {
+                        let def = *def;
+                        let mono = self.fn_value_mono(def.position())?;
+                        self.finish_call(CalleeMir::Mono(mono), &operands, ty, span)
+                    }
+                    // The function value arrives at runtime, through
+                    // a parameter of a function pointer type: the
+                    // call reads it and dispatches to the referenced
+                    // function.
+                    Some(Ty::FnPtr { .. }) => {
+                        let value = self.lower_expr(expr)?;
+                        self.finish_call(CalleeMir::FnRef(value), &operands, ty, span)
+                    }
+                    _ => Err(self.fail(
+                        CODE_EXPRESSION,
+                        format_args!("the callee expression is no function value"),
+                    )),
+                }
+            }
             FnCallee::Virtual {
                 receiver,
                 trait_def,
@@ -2795,6 +2848,43 @@ impl Walker<'_, '_> {
                 self.finish_call(callee, &operands, ty, span)
             }
         }
+    }
+
+    /// Resolves the monomorphized function of one function item
+    /// value.
+    ///
+    /// The item value carries no type arguments, so a generic item has
+    /// no representable instantiation and is rejected with code 603.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Reported`] after recording code 603 when the item
+    /// is generic, and code 607 when the instantiation exhausts
+    /// storage.
+    fn fn_value_mono(&mut self, def: DefIdRef) -> Result<MonoFnId, Reported> {
+        let count = self.driver.view.sig_param_count(def).unwrap_or(0);
+        for position in 0..count {
+            let Some(param) = self.driver.view.sig_param(def, position) else {
+                continue;
+            };
+            if matches!(self.driver.view.ty_kind(param), Some(Ty::Param(_))) {
+                return Err(self.fail(
+                    CODE_EXPRESSION,
+                    format_args!("a generic function value is not representable"),
+                ));
+            }
+        }
+        if let Some(result) = self.driver.view.sig_result(def)
+            && matches!(self.driver.view.ty_kind(result), Some(Ty::Param(_)))
+        {
+            return Err(self.fail(
+                CODE_EXPRESSION,
+                format_args!("a generic function value is not representable"),
+            ));
+        }
+        self.driver
+            .enqueue(def, &[], self.diags)
+            .map_err(|_| self.storage())
     }
 
     /// Resolves the monomorphized callee of one definition call and
@@ -2905,6 +2995,34 @@ impl Walker<'_, '_> {
                             span,
                         )?;
                     }
+                }
+                Ok(())
+            }
+            // A function item actual of a function pointer parameter
+            // contributes the signature of the item: every parameter
+            // leaf of the pointer pairs with the parameter type of the
+            // item, and the result leaves pair with the result type of
+            // the item.
+            Ty::FnPtr { params, result } => {
+                let (params, result) = (*params, *result);
+                let Some(Ty::Fn { def }) = self.driver.view.ty_kind(actual) else {
+                    return Ok(());
+                };
+                let def = def.position();
+                let declared_count = self.driver.view.ty_arg_count(params);
+                let sig_count = self.driver.view.sig_param_count(def).unwrap_or(0);
+                let len = declared_count.min(sig_count);
+                for offset in 0..len {
+                    let Some(declared_arg) = self.driver.view.ty_arg(params, offset) else {
+                        continue;
+                    };
+                    let Some(sig_arg) = self.driver.view.sig_param(def, offset) else {
+                        continue;
+                    };
+                    self.collect_subst(declared_arg, sig_arg, buffer, filled, span)?;
+                }
+                if let Some(sig_result) = self.driver.view.sig_result(def) {
+                    self.collect_subst(result, sig_result, buffer, filled, span)?;
                 }
                 Ok(())
             }

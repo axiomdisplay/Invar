@@ -138,7 +138,7 @@ use invar_arena::{Arena, Index, Interner, List};
 use invar_diagnostics::{Diagnostics, Span};
 
 use crate::mir::{
-    BasicBlock, BbId, LocalId, MirBody, MirModule, Operand, PlaceId, PlaceKind, Rvalue,
+    BasicBlock, BbId, CalleeMir, LocalId, MirBody, MirModule, Operand, PlaceId, PlaceKind, Rvalue,
     StatementKind, Terminator, TerminatorKind, TyId,
 };
 
@@ -915,10 +915,16 @@ impl Checker<'_> {
                 self.check_operand(body, state, operand, span);
             }
             TerminatorKind::Call {
+                callee,
                 args,
                 destination,
                 ..
             } => {
+                // An indirect call reads its function value operand like
+                // every other call input; static callees name no place.
+                if let CalleeMir::FnRef(value) = callee {
+                    self.check_operand(body, state, value, span);
+                }
                 for (_, arg) in body.operands.iter_list(args) {
                     self.check_operand(body, state, *arg, span);
                 }

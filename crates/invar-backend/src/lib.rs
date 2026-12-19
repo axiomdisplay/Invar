@@ -294,6 +294,8 @@ pub enum TyFacts {
         /// The definition of the function.
         def: DefIdRef,
     },
+    /// A function pointer value, emitted as a pointer.
+    FnPtr,
 }
 
 /// Read only projection of the typed program for LLVM IR emission.
@@ -529,7 +531,7 @@ fn ty_text(view: &dyn BackendView, ty: TyId, w: &mut Writer<'_, '_>) -> Result<(
         }
         TyFacts::Adt { def } => w.text(format_args!("%{}.{}", view.def_name(def), def)),
         TyFacts::DynPair => w.text(format_args!("{{ ptr, ptr }}")),
-        TyFacts::FnItem { .. } => w.text(format_args!("ptr")),
+        TyFacts::FnItem { .. } | TyFacts::FnPtr => w.text(format_args!("ptr")),
         TyFacts::Never => Err(EmitError::mismatch("a never typed place")),
         TyFacts::Builtin { id, .. } => {
             let text = builtin_text(id)?;
@@ -595,7 +597,7 @@ fn ty_size_align(view: &dyn BackendView, ty: TyId) -> Result<(u64, u64), EmitErr
         })?,
         TyFacts::Adt { def } => adt_size_align(view, def)?,
         TyFacts::DynPair => (16, 8),
-        TyFacts::FnItem { .. } => (8, 8),
+        TyFacts::FnItem { .. } | TyFacts::FnPtr => (8, 8),
         TyFacts::Builtin { id, .. } => match id {
             BuiltinId::Vec | BuiltinId::String => (32, 8),
             BuiltinId::Box => (16, 8),
@@ -1208,8 +1210,9 @@ impl fmt::Display for Addr {
 }
 
 /// One value in flight: a register, an address used as a reference
-/// value, or a constant immediate.
-enum Val {
+/// value, a constant immediate, or a function pointer value that
+/// names a module function.
+enum Val<'v> {
     /// One value register.
     Reg(u32),
     /// One address used as the value of a reference.
@@ -1222,9 +1225,12 @@ enum Val {
     Bool(bool),
     /// The unit value, which never renders.
     Unit,
+    /// The function pointer value of a function reference constant:
+    /// the global name of the monomorphized function it names.
+    FnRef(FnName<'v>),
 }
 
-impl fmt::Display for Val {
+impl fmt::Display for Val<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Reg(reg) => write!(f, "%v{reg}"),
@@ -1233,6 +1239,7 @@ impl fmt::Display for Val {
             Self::Float(bits) => write!(f, "0x{bits:016X}"),
             Self::Bool(value) => write!(f, "{value}"),
             Self::Unit => write!(f, "unit"),
+            Self::FnRef(name) => write!(f, "{name}"),
         }
     }
 }
@@ -1267,7 +1274,7 @@ struct FnEmitter<'m, 'v, 'w, 'a> {
     unsw_blocks: Arena<u32>,
 }
 
-impl FnEmitter<'_, '_, '_, '_> {
+impl<'m, 'v, 'w, 'a> FnEmitter<'m, 'v, 'w, 'a> {
     /// Emits the whole function.
     fn run(&mut self) -> Result<(), EmitError> {
         let name = fn_display_name(self.module, self.view, self.id)?;
@@ -1457,7 +1464,7 @@ impl FnEmitter<'_, '_, '_, '_> {
     }
 
     /// Reads one operand into a value.
-    fn operand(&mut self, op: Operand) -> Result<Val, EmitError> {
+    fn operand(&mut self, op: Operand) -> Result<Val<'v>, EmitError> {
         match op {
             Operand::Copy(place) | Operand::Move(place) => {
                 let ty = self.place_ty(place)?;
@@ -1490,6 +1497,7 @@ impl FnEmitter<'_, '_, '_, '_> {
             Operand::Const(Const::Byte(_)) => Ok(TyFacts::Byte),
             Operand::Const(Const::Unit) => Ok(TyFacts::Unit),
             Operand::Const(Const::Str(_)) | Operand::Const(Const::ByteStr(_)) => Ok(TyFacts::Str),
+            Operand::Const(Const::FnRef(_)) => Ok(TyFacts::FnPtr),
             Operand::Const(Const::ConstRef(_)) => {
                 Err(EmitError::unsupported("module constant references"))
             }
@@ -1498,7 +1506,7 @@ impl FnEmitter<'_, '_, '_, '_> {
 
     /// Renders one constant into a value. String constants and module
     /// constant references are the next chunk.
-    fn const_val(&mut self, c: Const) -> Result<Val, EmitError> {
+    fn const_val(&mut self, c: Const) -> Result<Val<'v>, EmitError> {
         match c {
             Const::Int { value, .. } => Ok(Val::Int(value)),
             Const::Float { bits, ty } => Ok(Val::Float(float_bits(bits, ty))),
@@ -1508,11 +1516,17 @@ impl FnEmitter<'_, '_, '_, '_> {
             Const::Unit => Ok(Val::Unit),
             Const::Str(_) | Const::ByteStr(_) => Err(EmitError::unsupported("string constants")),
             Const::ConstRef(_) => Err(EmitError::unsupported("module constant references")),
+            // A function reference constant renders as the function
+            // pointer value of the function it names.
+            Const::FnRef(id) => {
+                let name = fn_display_name(self.module, self.view, id)?;
+                Ok(Val::FnRef(name))
+            }
         }
     }
 
     /// Stores one value into a place.
-    fn store_val(&mut self, place: PlaceId, val: Val) -> Result<(), EmitError> {
+    fn store_val(&mut self, place: PlaceId, val: Val<'v>) -> Result<(), EmitError> {
         let ty = self.place_ty(place)?;
         let addr = self.place_addr(place)?;
         self.store_typed(ty, val, addr)
@@ -1520,7 +1534,7 @@ impl FnEmitter<'_, '_, '_, '_> {
 
     /// Stores one value of a known type into one address. Unit stores
     /// disappear.
-    fn store_typed(&mut self, ty: TyId, val: Val, addr: Addr) -> Result<(), EmitError> {
+    fn store_typed(&mut self, ty: TyId, val: Val<'v>, addr: Addr) -> Result<(), EmitError> {
         let facts = facts_of(self.view, ty)?;
         if matches!(facts, TyFacts::Unit) || matches!(val, Val::Unit) {
             return Ok(());
@@ -1537,7 +1551,7 @@ impl FnEmitter<'_, '_, '_, '_> {
         checked: bool,
         lhs: Operand,
         rhs: Operand,
-    ) -> Result<Val, EmitError> {
+    ) -> Result<Val<'v>, EmitError> {
         let left = self.operand_facts(lhs)?;
         let right = self.operand_facts(rhs)?;
         match (left, right) {
@@ -1563,7 +1577,7 @@ impl FnEmitter<'_, '_, '_, '_> {
         lhs: Operand,
         rhs: Operand,
         kind: IntTy,
-    ) -> Result<Val, EmitError> {
+    ) -> Result<Val<'v>, EmitError> {
         let a = self.operand(lhs)?;
         let b = self.operand(rhs)?;
         let bits = kind.bits();
@@ -1656,7 +1670,13 @@ impl FnEmitter<'_, '_, '_, '_> {
     }
 
     /// Emits one plain two operand integer instruction.
-    fn plain_op(&mut self, text: &str, bits: u32, a: Val, b: Val) -> Result<Val, EmitError> {
+    fn plain_op(
+        &mut self,
+        text: &str,
+        bits: u32,
+        a: Val<'v>,
+        b: Val<'v>,
+    ) -> Result<Val<'v>, EmitError> {
         let reg = self.new_reg();
         self.w
             .line(format_args!("  %v{reg} = {text} i{bits} {a}, {b}"))?;
@@ -1672,10 +1692,10 @@ impl FnEmitter<'_, '_, '_, '_> {
         code: u8,
         signed: bool,
         bits: u32,
-        a: Val,
-        b: Val,
+        a: Val<'v>,
+        b: Val<'v>,
         reason: TrapReason,
-    ) -> Result<Val, EmitError> {
+    ) -> Result<Val<'v>, EmitError> {
         let marker = if signed { "s" } else { "u" };
         let name = ovf_name(code);
         let packed = self.new_reg();
@@ -1720,7 +1740,7 @@ impl FnEmitter<'_, '_, '_, '_> {
         lhs: Operand,
         rhs: Operand,
         kind: FloatTy,
-    ) -> Result<Val, EmitError> {
+    ) -> Result<Val<'v>, EmitError> {
         let a = self.operand(lhs)?;
         let b = self.operand(rhs)?;
         let text = match kind {
@@ -1767,7 +1787,7 @@ impl FnEmitter<'_, '_, '_, '_> {
         op: BinOpMir,
         lhs: Operand,
         rhs: Operand,
-    ) -> Result<Val, EmitError> {
+    ) -> Result<Val<'v>, EmitError> {
         let a = self.operand(lhs)?;
         let b = self.operand(rhs)?;
         let reg = self.new_reg();
@@ -1790,7 +1810,7 @@ impl FnEmitter<'_, '_, '_, '_> {
 
     /// Emits one unary operation. Integer negation is always checked
     /// through the subtraction overflow intrinsic with zero.
-    fn unary_op(&mut self, op: UnOpMir, operand: Operand) -> Result<Val, EmitError> {
+    fn unary_op(&mut self, op: UnOpMir, operand: Operand) -> Result<Val<'v>, EmitError> {
         let facts = self.operand_facts(operand)?;
         let val = self.operand(operand)?;
         match (op, facts) {
@@ -1830,7 +1850,7 @@ impl FnEmitter<'_, '_, '_, '_> {
     /// Emits one explicit cast. DEC-010 permits only widening casts,
     /// so every emitted instruction is a `sext` or `zext`, and an
     /// equal source and destination type disappears.
-    fn cast_op(&mut self, place: PlaceId, operand: Operand) -> Result<Val, EmitError> {
+    fn cast_op(&mut self, place: PlaceId, operand: Operand) -> Result<Val<'v>, EmitError> {
         let src = self.operand_facts(operand)?;
         let dest_ty = self.place_ty(place)?;
         let dest = facts_of(self.view, dest_ty)?;
@@ -1855,7 +1875,7 @@ impl FnEmitter<'_, '_, '_, '_> {
     }
 
     /// Loads the discriminant of one enum place.
-    fn discriminant_op(&mut self, base: PlaceId) -> Result<Val, EmitError> {
+    fn discriminant_op(&mut self, base: PlaceId) -> Result<Val<'v>, EmitError> {
         let ty = self.place_ty(base)?;
         let facts = facts_of(self.view, ty)?;
         let TyFacts::Adt { def } = facts else {
@@ -1880,7 +1900,7 @@ impl FnEmitter<'_, '_, '_, '_> {
     /// Emits one bounds checked slice element access: the data pointer
     /// and length of the fat reference, the index load, the unsigned
     /// bounds comparison with the index trap, and the element load.
-    fn slice_elem(&mut self, base: PlaceId, index: LocalId) -> Result<Val, EmitError> {
+    fn slice_elem(&mut self, base: PlaceId, index: LocalId) -> Result<Val<'v>, EmitError> {
         let ty = self.place_ty(base)?;
         let facts = facts_of(self.view, ty)?;
         let TyFacts::Ref { inner, .. } = facts else {
@@ -2286,18 +2306,26 @@ impl FnEmitter<'_, '_, '_, '_> {
         destination: PlaceId,
         next: BbId,
     ) -> Result<(), EmitError> {
-        let CalleeMir::Mono(id) = callee else {
-            return Err(EmitError::unsupported(
-                "builtin, intrinsic, virtual, and iterator calls",
-            ));
+        // An indirect call resolves its callee statically when the
+        // function value operand is a function reference constant; a
+        // register carried function value keeps the call opaque, so it
+        // stays unsupported in this version.
+        let id = match callee {
+            CalleeMir::Mono(id) => *id,
+            CalleeMir::FnRef(Operand::Const(Const::FnRef(id))) => *id,
+            _ => {
+                return Err(EmitError::unsupported(
+                    "builtin, intrinsic, virtual, and iterator calls",
+                ));
+            }
         };
-        let callee_body =
-            self.module
-                .functions
-                .get(Index::from_position(*id))
-                .ok_or(EmitError {
-                    kind: EmitErrorKind::UnknownFunction(*id),
-                })?;
+        let callee_body = self
+            .module
+            .functions
+            .get(Index::from_position(id))
+            .ok_or(EmitError {
+                kind: EmitErrorKind::UnknownFunction(id),
+            })?;
         if callee_body.params != args.len() {
             return Err(EmitError::mismatch("the call argument count"));
         }
@@ -2308,7 +2336,7 @@ impl FnEmitter<'_, '_, '_, '_> {
                 .try_push(val)
                 .map_err(|_| EmitError::internal("emission arena exhausted"))?;
         }
-        let name = fn_display_name(self.module, self.view, *id)?;
+        let name = fn_display_name(self.module, self.view, id)?;
         let ret_ty = callee_body
             .local_ty(0)
             .ok_or(EmitError::internal("missing return slot of the callee"))?;

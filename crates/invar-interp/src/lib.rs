@@ -429,8 +429,8 @@ struct BoxVal {
 /// Integers are stored in the signed 128 bit domain: signed values in
 /// their exact magnitude, unsigned values as non negative numbers, so
 /// every stored value is inside its type range.
-// The function item form is read by no path of this chunk; it stays
-// part of the modeled algebra so values remain self describing.
+// The byte string form keeps its range payload for self description;
+// no path of the machine reads it yet.
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
 enum Value {
@@ -515,8 +515,9 @@ enum Value {
         /// The exclusive end offset.
         end: u64,
     },
-    /// A function item reference.
-    FnItem(DefIdRef),
+    /// A function item reference: the monomorphized function
+    /// identifier of the module that the value names.
+    FnItem(MonoFnId),
     /// An atomic cell value; Invar 0.1 is single threaded.
     Atomic(u64),
     /// The process allocator token of decision DEC-006; zero sized.
@@ -1224,24 +1225,20 @@ impl<'m, 'h> Machine<'m, 'h> {
         next: BbId,
     ) -> Result<Option<RunOutcome>, InterpError> {
         match callee {
-            CalleeMir::Mono(function) => {
-                let body = self.body_of(function)?;
-                if body.params != args.len() {
-                    return Err(internal("a call with an unexpected argument count"));
-                }
-                if self.depth >= self.limits.frame_limit {
-                    return Err(InterpError::FrameLimitExceeded);
-                }
-                {
-                    let caller = self.current_frame_mut()?;
-                    caller.resume = Some(Resume {
-                        destination,
-                        block: next,
-                        pc: 0,
-                    });
-                }
-                self.push_frame(body, args)?;
-                Ok(None)
+            CalleeMir::Mono(function) => self.enter_function(function, args, destination, next),
+            CalleeMir::FnRef(value) => {
+                // The function value operand names the callee: a call
+                // through a function pointer resolves the referenced
+                // function at call time and passes only the arguments.
+                let function = match self.eval_operand(value)? {
+                    Value::FnItem(function) => function,
+                    _ => {
+                        return Err(internal(
+                            "an indirect call on a value that is not a function reference",
+                        ));
+                    }
+                };
+                self.enter_function(function, args, destination, next)
             }
             CalleeMir::Builtin(builtin) => {
                 let result = self.exec_builtin(builtin, args)?;
@@ -1265,6 +1262,37 @@ impl<'m, 'h> Machine<'m, 'h> {
                 Ok(None)
             }
         }
+    }
+
+    /// Enters one named function of the module for a call.
+    ///
+    /// The frame limit is checked before the frame is pushed, the
+    /// caller records its resume position, and the callee receives the
+    /// call arguments as its parameters.
+    fn enter_function(
+        &mut self,
+        function: MonoFnId,
+        args: List<Operand>,
+        destination: PlaceId,
+        next: BbId,
+    ) -> Result<Option<RunOutcome>, InterpError> {
+        let body = self.body_of(function)?;
+        if body.params != args.len() {
+            return Err(internal("a call with an unexpected argument count"));
+        }
+        if self.depth >= self.limits.frame_limit {
+            return Err(InterpError::FrameLimitExceeded);
+        }
+        {
+            let caller = self.current_frame_mut()?;
+            caller.resume = Some(Resume {
+                destination,
+                block: next,
+                pc: 0,
+            });
+        }
+        self.push_frame(body, args)?;
+        Ok(None)
     }
 
     /// Executes one virtual call through a trait object reference.
@@ -2884,6 +2912,9 @@ fn const_value(value: Const) -> Result<Value, InterpError> {
         Const::Byte(value) => Ok(Value::Byte(value)),
         Const::Str(range) => Ok(Value::Str(range)),
         Const::ByteStr(range) => Ok(Value::ByteStr(range)),
+        // A function reference constant names one monomorphized
+        // function of the module.
+        Const::FnRef(function) => Ok(Value::FnItem(function)),
         // The lowering forwards a constant slot identifier when the
         // typed view cannot evaluate the constant, and the module
         // carries no constant table to resolve the slot.
@@ -3541,6 +3572,11 @@ fn render_into(value: &Value, line: &mut Line) -> Result<(), InterpError> {
             write!(line, "{signed}").map_err(|_| internal("a rendering beyond the line buffer"))
         }
         Value::Unit => Ok(()),
+        // A function reference renders as an opaque marker; the
+        // callable item has no printed value of its own.
+        Value::FnItem(_) => line
+            .write_str("<fn>")
+            .map_err(|_| internal("a rendering beyond the line buffer")),
         _ => Err(internal("a value kind without printable text")),
     }
 }

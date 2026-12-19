@@ -794,6 +794,20 @@ fn substitute_type(typed: &mut TypedProgram, ty: TyId, args: &[TyId]) -> Option<
             }
             typed.arena.intern(Ty::Adt { adt, args: rebuilt }).ok()
         }
+        Ty::FnPtr { params, result } => {
+            let rebuilt = substitute_list(typed, params, args)?;
+            let replaced = substitute_type(typed, result, args)?;
+            if rebuilt == params && replaced == result {
+                return Some(ty);
+            }
+            typed
+                .arena
+                .intern(Ty::FnPtr {
+                    params: rebuilt,
+                    result: replaced,
+                })
+                .ok()
+        }
         Ty::Builtin {
             id,
             region,
@@ -958,6 +972,7 @@ impl BackendView for BackendAdapter<'_> {
             Ty::Fn { def } => TyFacts::FnItem {
                 def: def.position(),
             },
+            Ty::FnPtr { .. } => TyFacts::FnPtr,
             Ty::Param(_) | Ty::Infer(_) | Ty::Error => return None,
         })
     }
