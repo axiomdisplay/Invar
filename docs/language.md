@@ -2,7 +2,7 @@
 
 ## Purpose
 
-This document is a contributor oriented tour of the Invar 0.1 language. Each section presents one complete, valid program, followed by a short explanation of the rules it exercises. The tour follows `spec.md` Draft 0.1 exactly: declarations and statements end with semicolons, ownership transfers of non `Copy` values are explicit, and every heap allocation names its allocator.
+This document is a contributor oriented tour of the Invar 0.1 language. Each section presents one program, followed by a short explanation of the rules it exercises. The tour follows `spec.md` Draft 0.5 exactly: declarations and statements end with semicolons, ownership transfers of non `Copy` values are explicit, and every heap allocation names its allocator.
 
 ## Scope
 
@@ -464,7 +464,7 @@ The program prints `2`. The supported orderings are `Relaxed`, `Acquire`, `Relea
 
 ## References
 
-1. `spec.md`: Invar Language Specification, Draft 0.1.
+1. `spec.md`: Invar Language Specification, Draft 0.5.
 2. `docs/grammar.md`: complete lexical and syntactic grammar.
 3. `examples/`: complete programs.
 4. `crates/invarc/tests/cases/`: executable corpus with expected outputs.

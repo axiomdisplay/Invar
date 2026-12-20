@@ -43,18 +43,24 @@ Memory Limit:
     Test process default.
 
 Result:
-    E0. The corpus and expectation files are complete and format
-    checked. Execution evidence is recorded when harness
-    integration completes; no result is claimed here.
+    E1. The harness is integrated and executes all 74 cases:
+    64 pass with their exact expectation, 10 fail. The failing
+    cases are ctr_for_array, ctr_for_vec, ctr_vec, demo_generics,
+    demo_vec, ty_generic_trait, err_borrow_exclusive_conflict,
+    err_borrow_shared_conflict, err_move_while_borrowed, and
+    err_use_after_move; four of them are accepted invalid programs
+    (an OWNERSHIP profile counterexample set) and six are output
+    mismatches of the generic and container forms. No result beyond
+    the executed cases is claimed.
 
 Explored Paths:
-    Format verification of all 122 corpus files: every .iv case has
+    Format verification of all 148 corpus files: every .iv case has
     an .expected file; every .expected file carries exactly one of
     the stdout with exit, stdout with trap, or errors forms.
 Pruned Paths:
     None.
 Unexplored Paths:
-    All 61 program executions; native emission runs.
+    Native emission runs of the corpus.
 
 Counterexample:
     None.

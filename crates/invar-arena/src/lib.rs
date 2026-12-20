@@ -766,9 +766,12 @@ pub struct Range {
 
 impl Range {
     /// End position, exclusive.
+    ///
+    /// Returns `None` when the end position does not fit the position
+    /// space, which a run produced by `append` never exceeds.
     #[must_use]
-    pub fn end(self) -> u32 {
-        self.start + self.len
+    pub fn end(self) -> Option<u32> {
+        self.start.checked_add(self.len)
     }
 }
 
@@ -838,14 +841,17 @@ impl Bytes {
     /// arena.
     #[must_use]
     pub fn slice(&self, range: Range) -> Option<&[u8]> {
-        if range.end() > self.arena.len {
+        // A hand constructed range can wrap the end position, so the
+        // bound is computed without overflow before it is compared.
+        let end = range.end()?;
+        if end > self.arena.len {
             return None;
         }
         if range.len == 0 {
             return Some(&[]);
         }
         let first = self.arena.directory.get(range.start)?;
-        let last = self.arena.directory.get(range.end() - 1)?;
+        let last = self.arena.directory.get(end - 1)?;
         if !core::ptr::eq(first, last) {
             // Appended runs never span chunks, so a run that starts and
             // ends in different chunks was not produced by `append`.

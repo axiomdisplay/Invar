@@ -2,7 +2,7 @@
 
 ## Purpose
 
-This document defines the lexical and syntactic grammar of the Invar 0.1 language as implemented by the `invarc` compiler. It serves as the reference for contributors who write, parse, or extend Invar source. Every production cited here traces back to a section of the language specification, `spec.md`, Draft 0.1.
+This document defines the lexical and syntactic grammar of the Invar 0.1 language as implemented by the `invarc` compiler. It serves as the reference for contributors who write, parse, or extend Invar source. Every production cited here traces back to a section of the language specification, `spec.md`, Draft 0.5.
 
 ## Scope
 

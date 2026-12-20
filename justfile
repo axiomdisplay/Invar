@@ -62,5 +62,5 @@ check-iv entry:
     cargo run --locked --quiet -p invarc -- check {{entry}}
 
 # Emit LLVM IR text for a single Invar source file.
-emit-llvm entry:
-    cargo run --locked --quiet -p invarc -- emit-llvm {{entry}}
+emit-llvm entry output:
+    cargo run --locked --quiet -p invarc -- emit-llvm {{entry}} -o {{output}}

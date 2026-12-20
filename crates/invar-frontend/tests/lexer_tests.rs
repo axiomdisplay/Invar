@@ -177,7 +177,7 @@ fn literal_contents_round_trip() {
         TokenKind::ByteStrLit(range) => range,
         _ => Range { start: 0, len: 0 },
     };
-    assert_eq!(first.end(), second.start);
+    assert_eq!(first.end(), Some(second.start));
 }
 
 /// Ranges returned for string tokens name contiguous runs of the byte
@@ -191,7 +191,7 @@ fn string_ranges_are_sliceable() {
     assert_eq!(strings.slice(second), Some(b"two".as_slice()));
     // The lexer uses the same arena kind; ranges of separate literals are
     // adjacent and non overlapping.
-    assert_eq!(first.end(), second.start);
+    assert_eq!(first.end(), Some(second.start));
 }
 
 /// Every numeric radix form and underscore placement scans.

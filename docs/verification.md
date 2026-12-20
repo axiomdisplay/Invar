@@ -70,12 +70,12 @@ No profile is claimed above E1. The workspace contains no SMT solver integration
 | `VER-006-bytes-contiguity.md` | `Bytes` run contiguity | Pass within bounds, E1 |
 | `VER-007-sourcemap-translation.md` | `SourceMap::line_col` | Pass within bounds, E1 |
 | `VER-008-diagnostics-rendering.md` | `Diagnostics::render` | Pass within bounds, E1 |
-| `VER-009-workspace-suite.md` | Foundation test suite execution | 24 of 24 tests pass, E1 |
+| `VER-009-workspace-suite.md` | Foundation test suite execution | 26 of 26 tests pass, E1 |
 | `VER-010-case-corpus.md` | Language case corpus | Defined; execution pending harness integration, E0 |
 
 ## Open obligations
 
-1. Execute the 61 case corpus through the harness and record the results; this raises the language level property rows to E1.
+1. Repair the ten failing corpus cases (ctr_for_array, ctr_for_vec, ctr_vec, demo_generics, demo_vec, ty_generic_trait, and the four err_ ownership rejections) so the corpus passes completely; the current state and the failing set are recorded in VER-010.
 2. Run the corpus under `emit-llvm` and archive the emitted text.
 3. Run the suite under Miri on the unsafe containing crates, which the CI pipeline schedules.
 4. Establish native execution with an LLVM toolchain and compare against the abstract machine.

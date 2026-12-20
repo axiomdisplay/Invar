@@ -2,7 +2,7 @@
 
 ## Purpose
 
-This repository implements the Invar language, Draft 0.1, as specified in `spec.md`: a statically typed systems language with explicit ownership, explicit moves for non `Copy` values, region based borrow checking, allocator driven heap allocation, checked arithmetic, and deterministic destruction. The compiler is `invarc`.
+This repository implements a subset of the Invar language, Draft 0.5, as specified in `spec.md`: a statically typed systems language with explicit ownership, explicit moves for non `Copy` values, region based borrow checking, allocator driven heap allocation, checked arithmetic, and deterministic destruction. The compiler is `invarc`.
 
 The implementation goal of the specification is native systems programming. The foundational objective, formally established memory safety, is a specification objective; this repository makes no formal verification claim. The evidence status of every subsystem appears in `docs/verification.md`.
 
@@ -14,23 +14,26 @@ The pipeline stages exist as eight workspace crates. The table states the status
 |---|---|---|---|
 | Typed arenas, interner | `invar-arena` | Implemented | E1, 16 unit tests |
 | Spans, source map, diagnostics | `invar-diagnostics` | Implemented | E1, 8 unit tests |
-| Lexer, parser, AST | `invar-frontend` | Implemented | E0 pending corpus execution |
-| Builtins, name resolution, types, coherence, lifetimes | `invar-semantic` | Implemented | E0 pending corpus execution |
-| MIR, lowering, drop elaboration, borrow check | `invar-mir` | Implemented | E0 pending corpus execution |
-| Abstract machine interpreter | `invar-interp` | Implemented | E0 pending corpus execution |
+| Lexer, parser, AST | `invar-frontend` | Implemented | E1, corpus executed |
+| Builtins, name resolution, types, coherence, lifetimes | `invar-semantic` | Implemented | E1, corpus executed |
+| MIR, lowering, drop elaboration, borrow check | `invar-mir` | Partially implemented | E1, corpus executed |
+| Abstract machine interpreter | `invar-interp` | Implemented | E1, corpus executed |
 | LLVM IR text emission, C runtime shim | `invar-backend` | Implemented as text emitter | E0, no LLVM toolchain in this environment |
-| Driver, prelude, case harness | `invarc` | Implemented | E0 pending corpus execution |
+| Driver, prelude, case harness | `invarc` | Implemented | E1, corpus executed |
 
 ### Known limitations
 
-1. The borrow checker is conservative and rejects some safe programs (specification section 7.6).
-2. `SystemAllocator` is the only allocator; its region parameter is vacuous (`docs/decisions/DEC-006-system-allocator.md`).
-3. Native execution has evidence class E0 in this environment because no LLVM toolchain is installed; `emit-llvm` produces text only.
-4. Float rendering follows the C `%.17g` contract with a documented residual last digit risk (`docs/decisions/DEC-011-float-rendering.md`).
-5. No `noalias` metadata is emitted (specification section 26.3).
-6. The features of specification section 29 are deferred: closures, async, user allocators, raw pointers, compile time evaluation, const generics, macros, reflection, operator overloading, inline assembly, FFI, and SIMD.
-7. Program arguments are the single documented exception to arena allocation.
-8. The exact 4xx and 5xx diagnostic numbers are owned by the checking stages; the case corpus encodes the integration table.
+1. The borrow checker is conservative and rejects some safe programs (specification section 7.6); the loop analysis currently over retains iterator loans, which rejects the array and vector iteration cases (`ctr_for_array`, `ctr_for_vec`, `ctr_vec`).
+2. Four invalid programs of the corpus are accepted instead of rejected: `err_borrow_exclusive_conflict`, `err_borrow_shared_conflict`, `err_move_while_borrowed`, `err_use_after_move`; the representation level borrow check misses them because the lowering emits one place per syntactic use of a local.
+3. Generic instantiation is incomplete: generic struct literals without explicit type arguments do not instantiate their parameters (`demo_generics`), and method calls through trait bounds inside generic functions name the bodyless declaration (`ty_generic_trait`).
+4. Ten corpus cases fail in total: the seven above, `demo_vec` (vector indexing is checked but not lowered), `ctr_for_vec`, and `ctr_vec`; 64 of the 74 cases pass.
+5. `SystemAllocator` is the only allocator; its region parameter is vacuous (`docs/decisions/DEC-006-system-allocator.md`).
+6. Native execution has evidence class E0 in this environment because no LLVM toolchain is installed; `emit-llvm` produces text only, and the emission subset currently excludes builtin, intrinsic, virtual, and iterator calls.
+7. Float rendering follows the C `%.17g` contract with a documented residual last digit risk (`docs/decisions/DEC-011-float-rendering.md`).
+8. No `noalias` metadata is emitted (specification section 26.3).
+9. The features of specification section 29 are deferred: closures, async, user allocators, raw pointers, compile time evaluation, const generics, macros, reflection, operator overloading, inline assembly, FFI, and SIMD.
+10. Program arguments are the single documented exception to arena allocation.
+11. The exact 4xx and 5xx diagnostic numbers are owned by the checking stages; the case corpus encodes the integration table.
 
 ## Build
 
@@ -64,7 +67,7 @@ Run a single Invar program through the abstract machine, or type check it, or em
 ```bash
 just run examples/hello.iv
 just check-iv examples/hello.iv
-just emit-llvm examples/hello.iv
+just emit-llvm examples/hello.iv hello.ll
 ```
 
 ## Task list
@@ -86,7 +89,7 @@ The `justfile` is the canonical task interface; CI invokes the same recipes.
 | `just ci` | Run the standard validation sequence |
 | `just run FILE` | Compile and run one Invar file |
 | `just check-iv FILE` | Type check one Invar file |
-| `just emit-llvm FILE` | Emit LLVM IR text for one Invar file |
+| `just emit-llvm FILE OUT` | Emit LLVM IR text for one Invar file |
 
 ## Exit codes
 
@@ -104,7 +107,7 @@ The `justfile` is the canonical task interface; CI invokes the same recipes.
 
 | Path | Contents |
 |---|---|
-| `spec.md` | Invar language specification, Draft 0.1 |
+| `spec.md` | Invar language specification, Draft 0.5 |
 | `rust standards.md` | Engineering standard (law) |
 | `doc standards.md` | Documentation standard |
 | `verification standards.md` | CEP-SMT-01 verification standard |
