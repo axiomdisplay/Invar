@@ -365,6 +365,22 @@ impl DropElaborator {
         list
     }
 
+    /// Produces the destruction sequence for exactly the scope
+    /// `scope`, when it is still the current one.
+    ///
+    /// A jump out of a construct (`break`, `continue`, `return`)
+    /// already consumed the scopes it crossed and emitted their
+    /// sequences on its own path. The fall through epilogue of the
+    /// construct then names the scope it pushed: when the jump already
+    /// consumed it, the epilogue emits nothing and leaves the
+    /// enclosing chain in place for the reachable continuation.
+    pub fn exit_scope_given(&mut self, scope: ScopeId) -> List<DropAction> {
+        if self.current != scope {
+            return self.empty_list();
+        }
+        self.exit_scope()
+    }
+
     /// Produces the destruction sequence for every scope until `target`
     /// becomes current. The target scope itself stays alive. Exits are
     /// produced innermost first, and consecutive exits append to the

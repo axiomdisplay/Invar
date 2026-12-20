@@ -1681,9 +1681,15 @@ impl Walker<'_, '_> {
         Ok(())
     }
 
-    /// Leaves the current scope and emits its drop sequence.
-    fn exit_scope_emit(&mut self) -> Result<(), Reported> {
-        let actions = self.drops.exit_scope();
+    /// Leaves exactly the scope `scope`, when it is still current, and
+    /// emits its drop sequence.
+    ///
+    /// A jump out of the construct that pushed `scope` consumed the
+    /// scope on its own path; the fall through epilogue then emits
+    /// nothing, so the destruction of the enclosing scopes stays where
+    /// it belongs instead of spilling into the exit edge.
+    fn exit_given_emit(&mut self, scope: ScopeId) -> Result<(), Reported> {
+        let actions = self.drops.exit_scope_given(scope);
         self.emit_actions(actions)
     }
 
@@ -1709,16 +1715,18 @@ impl Walker<'_, '_> {
             self.drops.declare_local(local);
         }
         let value = self.lower_block_value(entry)?;
-        if value != Operand::Const(Const::Unit) {
-            let place = self.local_place(0)?;
-            self.emit(
-                StatementKind::Assign {
-                    place,
-                    value: Rvalue::Use(value),
-                },
-                span,
-            )?;
-        }
+        // The return slot must carry a value on every fall through
+        // path, including the unit tail of one unit function: the
+        // abstract machine reads the slot at the return terminator
+        // instead of synthesizing a missing unit value.
+        let place = self.local_place(0)?;
+        self.emit(
+            StatementKind::Assign {
+                place,
+                value: Rvalue::Use(value),
+            },
+            span,
+        )?;
         self.exit_all_emit()?;
         self.terminate(TerminatorKind::Return, span)?;
         Ok(())
@@ -1733,7 +1741,7 @@ impl Walker<'_, '_> {
     fn lower_block_value(&mut self, block: TypedBlockId) -> Result<Operand, Reported> {
         let node = self.block(block)?;
         let (stmts, tail) = (node.stmts, node.tail);
-        self.drops.push_scope(false);
+        let scope = self.drops.push_scope(false);
         for offset in 0..stmts.len() {
             let id = self.stmt_at(stmts, offset)?;
             self.lower_stmt(id)?;
@@ -1747,7 +1755,7 @@ impl Walker<'_, '_> {
         {
             self.drops.mark_destroyed(EntryPlace::Local { local });
         }
-        self.exit_scope_emit()?;
+        self.exit_given_emit(scope)?;
         Ok(value)
     }
 
@@ -3187,7 +3195,7 @@ impl Walker<'_, '_> {
         // The right operand owns a scope of its own: its temporaries
         // die inside the operand, so the short circuit path never
         // observes their drops.
-        self.drops.push_scope(false);
+        let rhs_scope = self.drops.push_scope(false);
         let right = self.lower_expr(rhs)?;
         self.emit(
             StatementKind::Assign {
@@ -3196,7 +3204,7 @@ impl Walker<'_, '_> {
             },
             span,
         )?;
-        self.exit_scope_emit()?;
+        self.exit_given_emit(rhs_scope)?;
         let join = self.new_block(span)?;
         self.goto(join, span)?;
         self.current = short_block;
@@ -3280,9 +3288,9 @@ impl Walker<'_, '_> {
                     // The arm owns a scope of its own: its bindings and
                     // temporaries die inside the arm, so no other arm
                     // path observes their drops.
-                    self.drops.push_scope(false);
+                    let arm_scope = self.drops.push_scope(false);
                     let tail = self.lower_enum_arm(arms, variant, ctx)?;
-                    self.exit_scope_emit()?;
+                    self.exit_given_emit(arm_scope)?;
                     if let Some(tail) = tail {
                         tails.push(tail);
                     }
@@ -3535,9 +3543,9 @@ impl Walker<'_, '_> {
             // The arm owns a scope of its own: its bindings and
             // temporaries die inside the arm, so no other arm path
             // observes their drops.
-            self.drops.push_scope(false);
+            let arm_scope = self.drops.push_scope(false);
             self.bind_arm_result(bound, ctx, body)?;
-            self.exit_scope_emit()?;
+            self.exit_given_emit(arm_scope)?;
             tails.push(self.current);
         }
         self.current = fallback;
@@ -3583,7 +3591,7 @@ impl Walker<'_, '_> {
         // Each branch owns a scope of its own: its temporaries die
         // inside the branch, so the other branch path never observes
         // their drops.
-        self.drops.push_scope(false);
+        let then_scope = self.drops.push_scope(false);
         let value = self.lower_expr(then_branch)?;
         if let Some(place) = result_place {
             self.emit(
@@ -3594,10 +3602,10 @@ impl Walker<'_, '_> {
                 span,
             )?;
         }
-        self.exit_scope_emit()?;
+        self.exit_given_emit(then_scope)?;
         let then_tail = self.current;
         self.current = else_block;
-        self.drops.push_scope(false);
+        let else_scope = self.drops.push_scope(false);
         let else_tail = {
             if let Some(else_expr) = else_branch {
                 let value = self.lower_expr(else_expr)?;
@@ -3622,7 +3630,7 @@ impl Walker<'_, '_> {
                     )?;
                 }
             }
-            self.exit_scope_emit()?;
+            self.exit_given_emit(else_scope)?;
             self.current
         };
         let join = self.new_block(span)?;
@@ -3645,7 +3653,12 @@ impl Walker<'_, '_> {
         span: Span,
     ) -> Result<Operand, Reported> {
         let ty = self.sub(ty)?;
-        let header = self.current;
+        if self.loop_count >= MAX_LOOPS {
+            return Err(self.fail(
+                CODE_EXPRESSION,
+                format_args!("the body nests more than {MAX_LOOPS} loops"),
+            ));
+        }
         let after = self.new_block(span)?;
         let result = if self.unit_result(ty) {
             None
@@ -3657,12 +3670,11 @@ impl Walker<'_, '_> {
             None => None,
         };
         let outer = self.drops.current_scope();
-        if self.loop_count >= MAX_LOOPS {
-            return Err(self.fail(
-                CODE_EXPRESSION,
-                format_args!("the body nests more than {MAX_LOOPS} loops"),
-            ));
-        }
+        // The header is a fresh block: the back edge of the body must
+        // re-enter the loop body, not re-run the statements that
+        // precede the loop, so the pre header falls into it once.
+        let header = self.new_block(span)?;
+        self.goto(header, span)?;
         self.loops[self.loop_count] = Some(LoopCtx {
             header,
             after,
@@ -3670,6 +3682,7 @@ impl Walker<'_, '_> {
             outer,
         });
         self.loop_count += 1;
+        self.current = header;
         let value = self.lower_block_value(block)?;
         let _ = value;
         self.goto(header, span)?;
@@ -3688,21 +3701,19 @@ impl Walker<'_, '_> {
         body: TypedBlockId,
         span: Span,
     ) -> Result<Operand, Reported> {
-        let unit = self
-            .driver
-            .view
-            .ty_kind(TyId::from_position(0))
-            .map_or(TyId::from_position(0), |_| TyId::from_position(0));
-        let _ = unit;
-        let header = self.current;
-        let after = self.new_block(span)?;
-        let outer = self.drops.current_scope();
         if self.loop_count >= MAX_LOOPS {
             return Err(self.fail(
                 CODE_EXPRESSION,
                 format_args!("the body nests more than {MAX_LOOPS} loops"),
             ));
         }
+        let outer = self.drops.current_scope();
+        let after = self.new_block(span)?;
+        // The header owns the condition: it is a fresh block, so the
+        // back edge of the body re-evaluates the condition without
+        // re-running the statements that precede the loop.
+        let header = self.new_block(span)?;
+        self.goto(header, span)?;
         self.loops[self.loop_count] = Some(LoopCtx {
             header,
             after,
@@ -3710,6 +3721,7 @@ impl Walker<'_, '_> {
             outer,
         });
         self.loop_count += 1;
+        self.current = header;
         let condition = self.lower_expr(cond)?;
         let body_block = self.new_block(span)?;
         self.terminate(
@@ -3761,6 +3773,11 @@ impl Walker<'_, '_> {
         }
         self.exit_until_emit(ctx.outer)?;
         self.goto(ctx.after, span)?;
+        // The statements after the jump never run; the walker
+        // continues in a fresh block, so the fall through epilogues of
+        // the enclosing constructs never overwrite the exit edge.
+        let resume = self.new_block(span)?;
+        self.current = resume;
         Ok(())
     }
 
@@ -3780,22 +3797,31 @@ impl Walker<'_, '_> {
         };
         self.exit_until_emit(ctx.outer)?;
         self.goto(ctx.header, span)?;
+        // The statements after the jump never run; the walker
+        // continues in a fresh block, so the fall through epilogues of
+        // the enclosing constructs never overwrite the exit edge.
+        let resume = self.new_block(span)?;
+        self.current = resume;
         Ok(())
     }
 
     /// Lowers one function exit.
     fn lower_return(&mut self, value: Option<TypedExprId>, span: Span) -> Result<(), Reported> {
-        if let Some(value) = value {
-            let operand = self.lower_expr(value)?;
-            let place = self.local_place(0)?;
-            self.emit(
-                StatementKind::Assign {
-                    place,
-                    value: Rvalue::Use(operand),
-                },
-                span,
-            )?;
-        }
+        // A valueless return is the unit tail of one unit function: it
+        // still writes the unit value into the return slot, so the
+        // return terminator reads a written slot on this path too.
+        let operand = match value {
+            Some(value) => self.lower_expr(value)?,
+            None => Operand::Const(Const::Unit),
+        };
+        let place = self.local_place(0)?;
+        self.emit(
+            StatementKind::Assign {
+                place,
+                value: Rvalue::Use(operand),
+            },
+            span,
+        )?;
         self.exit_all_emit()?;
         self.terminate(TerminatorKind::Return, span)?;
         // The blocks after a return are unreachable; the walker

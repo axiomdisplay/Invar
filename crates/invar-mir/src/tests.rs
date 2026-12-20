@@ -23,7 +23,10 @@ use invar_semantic::typecheck::{ConstValue, LocalDecl, TypedBlock, TypedBody};
 use invar_semantic::types::Ty;
 
 use crate::lower::{TypedProgramView, lower_program};
-use crate::mir::{DefIdRef, MirBody, MirModule, TerminatorKind, TyId};
+use crate::mir::{
+    Const, DefIdRef, MirBody, MirModule, Operand, PlaceKind, Rvalue, StatementKind, TerminatorKind,
+    TyId,
+};
 
 /// The definition presented as the entry point.
 const ENTRY_DEF: DefIdRef = 7;
@@ -292,7 +295,20 @@ fn registers_the_entry_function() {
     let Some(block) = body.block(body.entry) else {
         panic!("the entry block was not registered");
     };
-    assert_eq!(block.statements.len(), 0);
+    // The unit tail still writes the return slot: the abstract machine
+    // reads local 0 at the return terminator.
+    let statements: Vec<_> = body.insts.iter_list(block.statements).collect();
+    assert_eq!(statements.len(), 1);
+    match statements[0].1.kind {
+        StatementKind::Assign { place, value } => {
+            let Some(place) = body.places.get(place) else {
+                panic!("the return slot place was not registered");
+            };
+            assert!(matches!(place.kind, PlaceKind::Local(0)));
+            assert!(matches!(value, Rvalue::Use(Operand::Const(Const::Unit))));
+        }
+        other => panic!("the entry statement is no return slot write: {other:?}"),
+    }
     assert!(matches!(block.terminator.kind, TerminatorKind::Return));
 }
 
