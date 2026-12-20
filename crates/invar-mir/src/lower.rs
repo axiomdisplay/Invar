@@ -752,8 +752,6 @@ struct MatchCtx {
     scrutinee_ty: TyId,
     /// The result place of the arms, when the match produces a value.
     result: Option<PlaceId>,
-    /// The block every arm branch joins into.
-    join: BbId,
     /// The span of the match expression.
     span: Span,
 }
@@ -3186,6 +3184,10 @@ impl Walker<'_, '_> {
             span,
         )?;
         self.current = rhs_block;
+        // The right operand owns a scope of its own: its temporaries
+        // die inside the operand, so the short circuit path never
+        // observes their drops.
+        self.drops.push_scope(false);
         let right = self.lower_expr(rhs)?;
         self.emit(
             StatementKind::Assign {
@@ -3194,6 +3196,7 @@ impl Walker<'_, '_> {
             },
             span,
         )?;
+        self.exit_scope_emit()?;
         let join = self.new_block(span)?;
         self.goto(join, span)?;
         self.current = short_block;
@@ -3220,6 +3223,11 @@ impl Walker<'_, '_> {
     }
 
     /// Lowers one match to variant or integer dispatch.
+    ///
+    /// The join block is allocated only after every arm body has
+    /// lowered, so each arm tail enters it with a forward edge: a
+    /// backward join edge would read as a loop back edge by the
+    /// conservative borrow analysis and poison the rest of the body.
     fn lower_match(
         &mut self,
         scrutinee: TypedExprId,
@@ -3232,11 +3240,10 @@ impl Walker<'_, '_> {
         let operand = self.lower_expr(scrutinee)?;
         let scrutinee_place = self.temp_with(Rvalue::Use(operand), scrutinee_ty, span, false)?;
         let enum_adt = self.enum_adt_of(scrutinee_ty);
-        let join = self.new_block(span)?;
         let result = if self.unit_result(ty) {
             None
         } else {
-            Some(self.fresh_local(ty, span)?)
+            Some(self.fresh_temp_local(ty, span)?)
         };
         let result_place = match result {
             Some(local) => Some(self.local_place(local)?),
@@ -3246,9 +3253,9 @@ impl Walker<'_, '_> {
             scrutinee: scrutinee_place,
             scrutinee_ty,
             result: result_place,
-            join,
             span,
         };
+        let mut tails = Vec::new();
         match enum_adt {
             Some(adt) => {
                 let variant_count = self.driver.view.enum_variant_count(adt).unwrap_or(0);
@@ -3270,12 +3277,25 @@ impl Walker<'_, '_> {
                 )?;
                 for variant in 0..variant_count {
                     self.current = arm_blocks[usize::try_from(variant).ok().unwrap_or(0)];
-                    self.lower_enum_arm(arms, variant, ctx)?;
+                    // The arm owns a scope of its own: its bindings and
+                    // temporaries die inside the arm, so no other arm
+                    // path observes their drops.
+                    self.drops.push_scope(false);
+                    let tail = self.lower_enum_arm(arms, variant, ctx)?;
+                    self.exit_scope_emit()?;
+                    if let Some(tail) = tail {
+                        tails.push(tail);
+                    }
                 }
             }
             None => {
-                self.lower_int_match(arms, ctx)?;
+                self.lower_int_match(arms, ctx, &mut tails)?;
             }
+        }
+        let join = self.new_block(span)?;
+        for tail in tails {
+            self.current = tail;
+            self.goto(join, span)?;
         }
         self.current = join;
         match result_place {
@@ -3309,15 +3329,17 @@ impl Walker<'_, '_> {
     }
 
     /// Lowers the arm block of one enum variant.
+    ///
+    /// Returns the block the arm body ended in, or `None` when no
+    /// arm covers the variant and the dispatch ends unreachable.
     fn lower_enum_arm(
         &mut self,
         arms: List<TypedArmId>,
         variant: u32,
         ctx: MatchCtx,
-    ) -> Result<(), Reported> {
+    ) -> Result<Option<BbId>, Reported> {
         let MatchCtx {
             scrutinee: scrutinee_place,
-            scrutinee_ty,
             span,
             ..
         } = ctx;
@@ -3343,25 +3365,22 @@ impl Walker<'_, '_> {
                         continue;
                     }
                     self.bind_arm_result(bound, ctx, body)?;
-                    return Ok(());
+                    return Ok(Some(self.current));
                 }
                 _ => continue,
             }
-            let downcast = self.push_place(
-                PlaceKind::Downcast {
-                    base: scrutinee_place,
-                    variant,
-                },
-                scrutinee_ty,
-            )?;
-            self.bind_pattern(pattern, downcast)?;
+            // The pattern lowers against the scrutinee itself: its
+            // variant pattern introduces the single downcast of the
+            // dispatch, and a second downcast here would project past
+            // the payload.
+            self.bind_pattern(pattern, scrutinee_place)?;
             self.finish_arm_body(body, ctx)?;
-            return Ok(());
+            return Ok(Some(self.current));
         }
         // No arm covers this variant: the semantic layer rejected the
         // body, so the block cannot execute.
         self.terminate(TerminatorKind::Unreachable, span)?;
-        Ok(())
+        Ok(None)
     }
 
     /// Whether one variant has an explicit variant arm.
@@ -3411,11 +3430,13 @@ impl Walker<'_, '_> {
         self.finish_arm_body(body, ctx)
     }
 
-    /// Finishes one arm body into its result place and the join.
+    /// Finishes one arm body into its result place.
+    ///
+    /// The arm tail keeps its terminator open: the match lowering
+    /// collects every tail and enters the join from it once every
+    /// arm has lowered.
     fn finish_arm_body(&mut self, body: TypedExprId, ctx: MatchCtx) -> Result<(), Reported> {
-        let MatchCtx {
-            result, join, span, ..
-        } = ctx;
+        let MatchCtx { result, span, .. } = ctx;
         let value = self.lower_expr(body)?;
         if let Some(place) = result {
             self.emit(
@@ -3426,11 +3447,19 @@ impl Walker<'_, '_> {
                 span,
             )?;
         }
-        self.goto(join, span)
+        Ok(())
     }
 
     /// Lowers a match on integers or booleans as a switch or chain.
-    fn lower_int_match(&mut self, arms: List<TypedArmId>, ctx: MatchCtx) -> Result<(), Reported> {
+    ///
+    /// Every arm body appends the block it ended in to `tails`, so
+    /// the match lowering can enter the join from it.
+    fn lower_int_match(
+        &mut self,
+        arms: List<TypedArmId>,
+        ctx: MatchCtx,
+        tails: &mut Vec<BbId>,
+    ) -> Result<(), Reported> {
         let MatchCtx {
             scrutinee: scrutinee_place,
             scrutinee_ty,
@@ -3503,7 +3532,13 @@ impl Walker<'_, '_> {
         for (block, body, bound) in literal_blocks {
             let Some(block) = block else { continue };
             self.current = block;
+            // The arm owns a scope of its own: its bindings and
+            // temporaries die inside the arm, so no other arm path
+            // observes their drops.
+            self.drops.push_scope(false);
             self.bind_arm_result(bound, ctx, body)?;
+            self.exit_scope_emit()?;
+            tails.push(self.current);
         }
         self.current = fallback;
         self.terminate(TerminatorKind::Unreachable, span)?;
@@ -3511,6 +3546,11 @@ impl Walker<'_, '_> {
     }
 
     /// Lowers one conditional expression.
+    ///
+    /// The join block is allocated only after both branch bodies have
+    /// lowered, so each branch tail enters it with a forward edge: a
+    /// backward join edge would read as a loop back edge by the
+    /// conservative borrow analysis and poison the rest of the body.
     fn lower_if(
         &mut self,
         cond: TypedExprId,
@@ -3523,7 +3563,7 @@ impl Walker<'_, '_> {
         let result = if self.unit_result(ty) && else_branch.is_some() {
             None
         } else {
-            Some(self.fresh_local(ty, span)?)
+            Some(self.fresh_temp_local(ty, span)?)
         };
         let result_place = match result {
             Some(local) => Some(self.local_place(local)?),
@@ -3540,6 +3580,10 @@ impl Walker<'_, '_> {
             span,
         )?;
         self.current = then_block;
+        // Each branch owns a scope of its own: its temporaries die
+        // inside the branch, so the other branch path never observes
+        // their drops.
+        self.drops.push_scope(false);
         let value = self.lower_expr(then_branch)?;
         if let Some(place) = result_place {
             self.emit(
@@ -3550,34 +3594,42 @@ impl Walker<'_, '_> {
                 span,
             )?;
         }
-        let join = self.new_block(span)?;
-        self.goto(join, span)?;
+        self.exit_scope_emit()?;
+        let then_tail = self.current;
         self.current = else_block;
-        if let Some(else_expr) = else_branch {
-            let value = self.lower_expr(else_expr)?;
-            if let Some(place) = result_place {
-                self.emit(
-                    StatementKind::Assign {
-                        place,
-                        value: Rvalue::Use(value),
-                    },
-                    span,
-                )?;
+        self.drops.push_scope(false);
+        let else_tail = {
+            if let Some(else_expr) = else_branch {
+                let value = self.lower_expr(else_expr)?;
+                if let Some(place) = result_place {
+                    self.emit(
+                        StatementKind::Assign {
+                            place,
+                            value: Rvalue::Use(value),
+                        },
+                        span,
+                    )?;
+                }
+            } else {
+                // A missing else branch produces the unit value.
+                if let Some(place) = result_place {
+                    self.emit(
+                        StatementKind::Assign {
+                            place,
+                            value: Rvalue::Use(Operand::Const(Const::Unit)),
+                        },
+                        span,
+                    )?;
+                }
             }
-            self.goto(join, span)?;
-        } else {
-            // A missing else branch produces the unit value.
-            if let Some(place) = result_place {
-                self.emit(
-                    StatementKind::Assign {
-                        place,
-                        value: Rvalue::Use(Operand::Const(Const::Unit)),
-                    },
-                    span,
-                )?;
-            }
-            self.goto(join, span)?;
-        }
+            self.exit_scope_emit()?;
+            self.current
+        };
+        let join = self.new_block(span)?;
+        self.current = then_tail;
+        self.goto(join, span)?;
+        self.current = else_tail;
+        self.goto(join, span)?;
         self.current = join;
         match result_place {
             Some(place) => self.read_place(place),
@@ -3598,7 +3650,7 @@ impl Walker<'_, '_> {
         let result = if self.unit_result(ty) {
             None
         } else {
-            Some(self.fresh_local(ty, span)?)
+            Some(self.fresh_temp_local(ty, span)?)
         };
         let result_place = match result {
             Some(local) => Some(self.local_place(local)?),
@@ -3793,8 +3845,7 @@ impl Walker<'_, '_> {
         )?;
         let value = self.read_place(payload_field)?;
         let result = self.temp_with(Rvalue::Use(value), payload_field_ty, span, false)?;
-        let join = self.new_block(span)?;
-        self.goto(join, span)?;
+        let carrying_tail = self.current;
         self.current = missing;
         // The failing variant is rebuilt inside the function result
         // and returned to the caller.
@@ -3802,6 +3853,11 @@ impl Walker<'_, '_> {
         self.exit_all_emit()?;
         self.terminate(TerminatorKind::Return, span)?;
         let resume = self.new_block(span)?;
+        // The join is allocated after both branch tails so each
+        // enters it with a forward edge.
+        let join = self.new_block(span)?;
+        self.current = carrying_tail;
+        self.goto(join, span)?;
         self.current = resume;
         self.goto(join, span)?;
         self.current = join;
