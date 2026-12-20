@@ -936,7 +936,9 @@ impl Checker<'_> {
         span: Span,
     ) {
         match value {
-            Rvalue::Use(operand) | Rvalue::UnaryOp { operand, .. } | Rvalue::Cast { operand } => {
+            Rvalue::Use(operand)
+            | Rvalue::UnaryOp { operand, .. }
+            | Rvalue::Cast { operand, .. } => {
                 self.check_operand(body, state, operand, span);
             }
             Rvalue::BinaryOp { lhs, rhs, .. } => {

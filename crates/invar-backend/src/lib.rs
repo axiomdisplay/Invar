@@ -1450,8 +1450,8 @@ impl<'v> FnEmitter<'_, 'v, '_, '_> {
                 let val = self.unary_op(*op, *operand)?;
                 self.store_val(place, &val)
             }
-            Rvalue::Cast { operand } => {
-                let val = self.cast_op(place, *operand)?;
+            Rvalue::Cast { operand, target } => {
+                let val = self.cast_op(place, *operand, *target)?;
                 self.store_val(place, &val)
             }
             Rvalue::Aggregate(kind, ops) => self.emit_aggregate(place, kind, *ops),
@@ -1854,14 +1854,23 @@ impl<'v> FnEmitter<'_, 'v, '_, '_> {
     /// Emits one explicit cast. DEC-010 permits only widening casts,
     /// so every emitted instruction is a `sext` or `zext`, and an
     /// equal source and destination type disappears.
-    fn cast_op(&mut self, place: PlaceId, operand: Operand) -> Result<Val<'v>, EmitError> {
+    fn cast_op(
+        &mut self,
+        place: PlaceId,
+        operand: Operand,
+        target: IntTy,
+    ) -> Result<Val<'v>, EmitError> {
         let src = self.operand_facts(operand)?;
-        let dest_ty = self.place_ty(place)?;
-        let dest = facts_of(self.view, dest_ty)?;
+        let dest = facts_of(self.view, self.place_ty(place)?)?;
         let val = self.operand(operand)?;
-        let (TyFacts::Int(source), TyFacts::Int(target)) = (src, dest) else {
+        let (TyFacts::Int(source), TyFacts::Int(dest_target)) = (src, dest) else {
             return Err(EmitError::mismatch("a cast between these types"));
         };
+        if dest_target != target {
+            return Err(EmitError::mismatch(
+                "a cast whose place type disagrees with its target",
+            ));
+        }
         if source == target {
             return Ok(val);
         }

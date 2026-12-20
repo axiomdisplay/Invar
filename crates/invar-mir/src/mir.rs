@@ -373,11 +373,14 @@ pub enum Rvalue {
         /// The operand.
         operand: Operand,
     },
-    /// An explicit numeric conversion. The destination place determines
-    /// the target type.
+    /// An explicit numeric conversion to the target integer type. The
+    /// destination place carries the same target type, so every
+    /// executor of the conversion reads the target from the rvalue.
     Cast {
         /// The operand to convert.
         operand: Operand,
+        /// The integer type the operand converts to.
+        target: IntTy,
     },
     /// Creates a reference to a place.
     Ref {

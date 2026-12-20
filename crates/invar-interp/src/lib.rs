@@ -169,10 +169,9 @@
 //!   monomorphized destructor. Values without a definition identifier
 //!   and values whose identifier names no function destroy
 //!   structurally only.
-//! * `Rvalue::Cast` executes as a value preserving identity because
-//!   the representation does not carry the target type (digest open
-//!   question 2); the permitted widening casts never change the
-//!   numeric value.
+//! * `Rvalue::Cast` wraps the stored bits to the target integer type
+//!   the rvalue carries and retags the value; the permitted widening
+//!   casts of decision DEC-010 never change the numeric value.
 //! * `Const::ConstRef` is rejected: the lowering still forwards a
 //!   constant slot identifier when the typed view cannot evaluate the
 //!   constant, and the module carries no constant table to resolve the
@@ -1490,9 +1489,9 @@ impl<'m, 'h> Machine<'m, 'h> {
                 let subject = self.eval_operand(operand)?;
                 apply_unary(op, &subject)
             }
-            Rvalue::Cast { operand } => {
+            Rvalue::Cast { operand, target } => {
                 let subject = self.eval_operand(operand)?;
-                apply_cast(&subject)
+                apply_cast(&subject, target)
             }
             Rvalue::Ref { mutable, place } => {
                 let resolution = self.resolve_place(place)?;
@@ -3313,15 +3312,22 @@ fn apply_unary(op: UnOpMir, value: &Value) -> Result<Value, InterpError> {
     }
 }
 
-/// Applies one explicit cast.
+/// Applies one explicit cast to the target integer type.
 ///
-/// The representation does not carry the target type of a cast, so
-/// the machine executes the value preserving identity of the permitted
-/// widening casts and keeps the source type tag; the numeric value
-/// never changes (digest open question 2).
-fn apply_cast(value: &Value) -> Result<Value, InterpError> {
+/// The conversion wraps the stored bits to the target width and retags
+/// the value to the target type. The permitted widening casts of
+/// decision DEC-010 never change the numeric value, and the synthetic
+/// index conversion of a negative signed value wraps into one huge
+/// unsigned index that the bounds check rejects.
+fn apply_cast(value: &Value, target: IntTy) -> Result<Value, InterpError> {
     match value {
-        Value::Int { .. } => Ok(value.clone()),
+        Value::Int { bits, .. } => {
+            let converted = convert_wrapping(*bits, target)?;
+            Ok(Value::Int {
+                bits: converted,
+                ty: target,
+            })
+        }
         _ => Err(internal("a cast on a value that is not an integer")),
     }
 }

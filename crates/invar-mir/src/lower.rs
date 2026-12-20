@@ -1948,17 +1948,17 @@ impl Walker<'_, '_> {
         span: Span,
     ) -> Result<Operand, Reported> {
         let ty = self.sub(ty)?;
-        let start = self.body.operands.next_index();
-        let mut len = 0u32;
+        // The operands collect into one vector first: lowering an
+        // argument can push its own operands into the shared arena,
+        // for example the argument operands of one nested call, so a
+        // range captured before the lowering would name the wrong
+        // positions.
+        let mut operands = Vec::new();
         for offset in 0..args.len() {
             let arg = self.expr_at(args, offset)?;
-            let operand = self.lower_expr(arg)?;
-            if self.body.operands.try_push(operand).is_err() {
-                return Err(self.storage());
-            }
-            len += 1;
+            operands.push(self.lower_expr(arg)?);
         }
-        let ops = List::from_positions(start, len);
+        let ops = self.push_operands(&operands)?;
         let agg = Aggregate::Variant {
             adt: adt.position(),
             variant: index,
@@ -2083,8 +2083,23 @@ impl Walker<'_, '_> {
         span: Span,
     ) -> Result<Operand, Reported> {
         let target = self.sub(ty)?;
+        let Some(Ty::Int(int_ty)) = self.driver.view.ty_kind(target) else {
+            return Err(self.fail(
+                CODE_EXPRESSION,
+                format_args!("the conversion target is no integer type"),
+            ));
+        };
+        let int_ty = *int_ty;
         let value = self.lower_expr(operand)?;
-        let place = self.temp_with(Rvalue::Cast { operand: value }, target, span, false)?;
+        let place = self.temp_with(
+            Rvalue::Cast {
+                operand: value,
+                target: int_ty,
+            },
+            target,
+            span,
+            false,
+        )?;
         self.read_place(place)
     }
 
@@ -2370,20 +2385,29 @@ impl Walker<'_, '_> {
         )
     }
 
-    /// Lowers one index expression into a local slot.
+    /// Lowers one index expression into a `usize` local slot.
+    ///
+    /// The bounds checks of the array and slice paths compare the index
+    /// slot against one `usize` bound, so the slot always holds a
+    /// `usize` value: an index of another integer kind converts through
+    /// one widening conversion, and a negative value wraps into one
+    /// huge unsigned index that the bounds check rejects.
     fn lower_index_local(&mut self, index: TypedExprId, span: Span) -> Result<LocalId, Reported> {
         let index_ref_ty = self.expr_ty(index)?;
         let ty = self.sub(index_ref_ty)?;
-        let local = self.fresh_temp_local(ty, span)?;
+        let usize_ty = self.driver.view.usize_ty();
+        let local = self.fresh_temp_local(usize_ty, span)?;
         let place = self.local_place(local)?;
         let operand = self.lower_expr(index)?;
-        self.emit(
-            StatementKind::Assign {
-                place,
-                value: Rvalue::Use(operand),
-            },
-            span,
-        )?;
+        let value = if self.driver.view.ty_eq(ty, usize_ty) {
+            Rvalue::Use(operand)
+        } else {
+            Rvalue::Cast {
+                operand,
+                target: IntTy::Usize,
+            }
+        };
+        self.emit(StatementKind::Assign { place, value }, span)?;
         Ok(local)
     }
 
@@ -4011,8 +4035,8 @@ impl Walker<'_, '_> {
         let inner_ty = self.sub(coerced_unsub)?;
         let operand = self.lower_expr(inner)?;
         let array_ref = self.temp_with(Rvalue::Use(operand), inner_ty, span, true)?;
-        // The slice reference is the pair of a first element reference
-        // and the element count.
+        // The slice reference is the pair of a data reference to the
+        // array and the element count.
         let (element_ty, length) = match self.driver.view.ty_kind(inner_ty) {
             Some(Ty::Ref { inner: pointee, .. }) => {
                 let pointee = *pointee;
@@ -4035,37 +4059,20 @@ impl Walker<'_, '_> {
             }
         };
         let array_place = self.push_place(PlaceKind::Deref(array_ref), element_ty)?;
-        let index_ty = Self::index_ty();
-        let zero = self.fresh_temp_local(index_ty, span)?;
-        let zero_place = self.local_place(zero)?;
-        self.emit(
-            StatementKind::Assign {
-                place: zero_place,
-                value: Rvalue::Use(Operand::Const(Const::Int {
-                    value: 0,
-                    ty: IntTy::Usize,
-                })),
-            },
-            span,
-        )?;
-        let first_place = self.push_place(
-            PlaceKind::Index {
-                base: array_place,
-                index: zero,
-            },
-            element_ty,
-        )?;
-        let first = self.temp_with(
+        // The data reference of the pair names the whole array: every
+        // element access projects its element position onto the data
+        // reference, exactly like the receiver of the `iter` builtin.
+        let data = self.temp_with(
             Rvalue::Ref {
                 mutable: false,
-                place: first_place,
+                place: array_place,
             },
-            ty,
+            inner_ty,
             span,
             true,
         )?;
         let ops = self.push_operands(&[
-            Operand::Copy(first),
+            Operand::Copy(data),
             Operand::Const(Const::Int {
                 value: i128::from(i64::try_from(length).unwrap_or(0)),
                 ty: IntTy::Usize,
@@ -4167,11 +4174,6 @@ impl Walker<'_, '_> {
     fn pat_ty(&mut self, pattern: TypedPatId) -> Result<TyId, Reported> {
         let node = self.pat(pattern)?;
         Ok(node.ty)
-    }
-
-    /// The integer type of index locals.
-    fn index_ty() -> TyId {
-        TyId::from_position(0)
     }
 
     /// Whether a result type is the unit type.
