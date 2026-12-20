@@ -460,10 +460,10 @@ where
     T: PartialEq + Copy,
 {
     for position in 0..arena.len() {
-        if let Some(found) = arena.get(Index::from_position(position)) {
-            if found == value {
-                return true;
-            }
+        if let Some(found) = arena.get(Index::from_position(position))
+            && found == value
+        {
+            return true;
         }
     }
     false
@@ -572,14 +572,13 @@ fn ty_size_align(view: &dyn BackendView, ty: TyId) -> Result<(u64, u64), EmitErr
     let facts = facts_of(view, ty)?;
     Ok(match facts {
         TyFacts::Bool | TyFacts::Byte => (1, 1),
-        TyFacts::Char => (4, 4),
+        TyFacts::Char | TyFacts::Float(FloatTy::F32) => (4, 4),
         TyFacts::Unit => (0, 1),
         TyFacts::Int(kind) => {
             let size = u64::from(kind.bits()) / 8;
             (size, size)
         }
-        TyFacts::Float(FloatTy::F32) => (4, 4),
-        TyFacts::Float(FloatTy::F64) => (8, 8),
+        TyFacts::Float(FloatTy::F64) | TyFacts::FnItem { .. } | TyFacts::FnPtr => (8, 8),
         TyFacts::Ref { inner, .. } => match facts_of(view, inner)? {
             TyFacts::Str | TyFacts::Slice { .. } => (16, 8),
             _ => (8, 8),
@@ -597,7 +596,6 @@ fn ty_size_align(view: &dyn BackendView, ty: TyId) -> Result<(u64, u64), EmitErr
         })?,
         TyFacts::Adt { def } => adt_size_align(view, def)?,
         TyFacts::DynPair => (16, 8),
-        TyFacts::FnItem { .. } | TyFacts::FnPtr => (8, 8),
         TyFacts::Builtin { id, .. } => match id {
             BuiltinId::Vec | BuiltinId::String => (32, 8),
             BuiltinId::Box => (16, 8),
@@ -798,18 +796,18 @@ fn fn_display_name<'v>(
     let base = view.symbol(symbol);
     let mut suffix = None;
     for other in 0..id {
-        if let Some(other_symbol) = fn_symbol(module, other) {
-            if other_symbol == symbol {
-                suffix = Some(id);
-            }
+        if let Some(other_symbol) = fn_symbol(module, other)
+            && other_symbol == symbol
+        {
+            suffix = Some(id);
         }
     }
-    if suffix.is_none() && base == "main" {
-        if let Some(entry) = module.entry {
-            if entry != id {
-                suffix = Some(id);
-            }
-        }
+    if suffix.is_none()
+        && base == "main"
+        && let Some(entry) = module.entry
+        && entry != id
+    {
+        suffix = Some(id);
     }
     Ok(FnName { base, suffix })
 }
@@ -938,8 +936,9 @@ impl ModuleEmitter<'_, '_> {
         let facts = facts_of(self.view, ty)?;
         match facts {
             TyFacts::Ref { inner, .. } => self.collect_type(inner)?,
-            TyFacts::Slice { element } => self.collect_type(element)?,
-            TyFacts::Array { element, .. } => self.collect_type(element)?,
+            TyFacts::Slice { element } | TyFacts::Array { element, .. } => {
+                self.collect_type(element)?;
+            }
             TyFacts::Tuple { elements } => {
                 for index in 0..elements {
                     let arg = self.view.ty_arg(ty, index).ok_or(facts_unknown(ty))?;
@@ -965,32 +964,37 @@ impl ModuleEmitter<'_, '_> {
             Rvalue::BinaryOp {
                 op, checked, lhs, ..
             } => {
-                if *checked && matches!(op, BinOpMir::Add | BinOpMir::Sub | BinOpMir::Mul) {
-                    if let Some(kind) = self.operand_int_ty(body, *lhs) {
-                        let code = match op {
-                            BinOpMir::Add => 0,
-                            BinOpMir::Sub => 1,
-                            _ => 2,
-                        };
-                        self.push_intrinsic(kind, code)?;
-                    }
+                if *checked
+                    && matches!(op, BinOpMir::Add | BinOpMir::Sub | BinOpMir::Mul)
+                    && let Some(kind) = self.operand_int_ty(body, *lhs)
+                {
+                    let code = match op {
+                        BinOpMir::Add => 0,
+                        BinOpMir::Sub => 1,
+                        _ => 2,
+                    };
+                    self.push_intrinsic(kind, code)?;
                 }
             }
-            Rvalue::UnaryOp { op, operand } => {
-                if let UnOpMir::Neg = op {
-                    if let Some(kind) = self.operand_int_ty(body, *operand) {
-                        self.push_intrinsic(kind, 1)?;
-                    }
+            // Only integer negation contributes its overflow
+            // intrinsic; every other unary operation contributes
+            // nothing.
+            Rvalue::UnaryOp {
+                op: UnOpMir::Neg,
+                operand,
+            } => {
+                if let Some(kind) = self.operand_int_ty(body, *operand) {
+                    self.push_intrinsic(kind, 1)?;
                 }
             }
-            Rvalue::Aggregate(kind, _) => match kind {
-                Aggregate::Struct { adt, .. } | Aggregate::Variant { adt, .. } => {
-                    if *adt != DYN_PAIR_ADT {
-                        self.push_adt(*adt)?;
-                    }
-                }
-                _ => {}
-            },
+            // Struct and variant aggregates contribute their ADT,
+            // except the built in dyn pair.
+            Rvalue::Aggregate(
+                Aggregate::Struct { adt, .. } | Aggregate::Variant { adt, .. },
+                _,
+            ) if *adt != DYN_PAIR_ADT => {
+                self.push_adt(*adt)?;
+            }
             _ => {}
         }
         Ok(())
@@ -1008,7 +1012,7 @@ impl ModuleEmitter<'_, '_> {
                 }
             }
             Operand::Const(Const::Int { ty, .. }) => Some(ty),
-            _ => None,
+            Operand::Const(_) => None,
         }
     }
 
@@ -1274,7 +1278,7 @@ struct FnEmitter<'m, 'v, 'w, 'a> {
     unsw_blocks: Arena<u32>,
 }
 
-impl<'m, 'v, 'w, 'a> FnEmitter<'m, 'v, 'w, 'a> {
+impl<'v> FnEmitter<'_, 'v, '_, '_> {
     /// Emits the whole function.
     fn run(&mut self) -> Result<(), EmitError> {
         let name = fn_display_name(self.module, self.view, self.id)?;
@@ -1387,10 +1391,10 @@ impl<'m, 'v, 'w, 'a> FnEmitter<'m, 'v, 'w, 'a> {
             return Err(EmitError::unsupported("message carrying traps"));
         }
         for position in 0..self.traps.len() {
-            if let Some(found) = self.traps.get(Index::from_position(position)) {
-                if *found == reason {
-                    return Ok(position);
-                }
+            if let Some(found) = self.traps.get(Index::from_position(position))
+                && *found == reason
+            {
+                return Ok(position);
             }
         }
         let id = self.traps.len();
@@ -1425,13 +1429,13 @@ impl<'m, 'v, 'w, 'a> FnEmitter<'m, 'v, 'w, 'a> {
         match value {
             Rvalue::Use(op) => {
                 let val = self.operand(*op)?;
-                self.store_val(place, val)
+                self.store_val(place, &val)
             }
             Rvalue::Ref {
                 place: borrowed, ..
             } => {
                 let addr = self.place_addr(*borrowed)?;
-                self.store_val(place, Val::Addr(addr))
+                self.store_val(place, &Val::Addr(addr))
             }
             Rvalue::BinaryOp {
                 op,
@@ -1440,24 +1444,24 @@ impl<'m, 'v, 'w, 'a> FnEmitter<'m, 'v, 'w, 'a> {
                 rhs,
             } => {
                 let val = self.binary_op(*op, *checked, *lhs, *rhs)?;
-                self.store_val(place, val)
+                self.store_val(place, &val)
             }
             Rvalue::UnaryOp { op, operand } => {
                 let val = self.unary_op(*op, *operand)?;
-                self.store_val(place, val)
+                self.store_val(place, &val)
             }
             Rvalue::Cast { operand } => {
                 let val = self.cast_op(place, *operand)?;
-                self.store_val(place, val)
+                self.store_val(place, &val)
             }
             Rvalue::Aggregate(kind, ops) => self.emit_aggregate(place, kind, *ops),
             Rvalue::Discriminant(base) => {
                 let val = self.discriminant_op(*base)?;
-                self.store_val(place, val)
+                self.store_val(place, &val)
             }
             Rvalue::SliceElem { base, index } => {
                 let val = self.slice_elem(*base, *index)?;
-                self.store_val(place, val)
+                self.store_val(place, &val)
             }
             Rvalue::Len(_) => Err(EmitError::unsupported("length rvalues")),
         }
@@ -1496,7 +1500,7 @@ impl<'m, 'v, 'w, 'a> FnEmitter<'m, 'v, 'w, 'a> {
             Operand::Const(Const::Char(_)) => Ok(TyFacts::Char),
             Operand::Const(Const::Byte(_)) => Ok(TyFacts::Byte),
             Operand::Const(Const::Unit) => Ok(TyFacts::Unit),
-            Operand::Const(Const::Str(_)) | Operand::Const(Const::ByteStr(_)) => Ok(TyFacts::Str),
+            Operand::Const(Const::Str(_) | Const::ByteStr(_)) => Ok(TyFacts::Str),
             Operand::Const(Const::FnRef(_)) => Ok(TyFacts::FnPtr),
             Operand::Const(Const::ConstRef(_)) => {
                 Err(EmitError::unsupported("module constant references"))
@@ -1526,15 +1530,15 @@ impl<'m, 'v, 'w, 'a> FnEmitter<'m, 'v, 'w, 'a> {
     }
 
     /// Stores one value into a place.
-    fn store_val(&mut self, place: PlaceId, val: Val<'v>) -> Result<(), EmitError> {
+    fn store_val(&mut self, place: PlaceId, val: &Val<'v>) -> Result<(), EmitError> {
         let ty = self.place_ty(place)?;
         let addr = self.place_addr(place)?;
-        self.store_typed(ty, val, addr)
+        self.store_typed(ty, val, &addr)
     }
 
     /// Stores one value of a known type into one address. Unit stores
     /// disappear.
-    fn store_typed(&mut self, ty: TyId, val: Val<'v>, addr: Addr) -> Result<(), EmitError> {
+    fn store_typed(&mut self, ty: TyId, val: &Val<'v>, addr: &Addr) -> Result<(), EmitError> {
         let facts = facts_of(self.view, ty)?;
         if matches!(facts, TyFacts::Unit) || matches!(val, Val::Unit) {
             return Ok(());
@@ -1590,14 +1594,14 @@ impl<'m, 'v, 'w, 'a> FnEmitter<'m, 'v, 'w, 'a> {
                         BinOpMir::Sub => 1,
                         _ => 2,
                     };
-                    self.overflow_op(code, signed, bits, a, b, TrapReason::IntegerOverflow)
+                    self.overflow_op(code, signed, bits, &a, &b, TrapReason::IntegerOverflow)
                 } else {
                     let text = match op {
                         BinOpMir::Add => "add",
                         BinOpMir::Sub => "sub",
                         _ => "mul",
                     };
-                    self.plain_op(text, bits, a, b)
+                    self.plain_op(text, bits, &a, &b)
                 }
             }
             BinOpMir::Div | BinOpMir::Rem => {
@@ -1630,7 +1634,7 @@ impl<'m, 'v, 'w, 'a> FnEmitter<'m, 'v, 'w, 'a> {
                     (BinOpMir::Rem, true) => "srem",
                     _ => "urem",
                 };
-                self.plain_op(text, bits, a, b)
+                self.plain_op(text, bits, &a, &b)
             }
             BinOpMir::Eq
             | BinOpMir::Ne
@@ -1661,7 +1665,7 @@ impl<'m, 'v, 'w, 'a> FnEmitter<'m, 'v, 'w, 'a> {
                     BinOpMir::BitOr => "or",
                     _ => "xor",
                 };
-                self.plain_op(text, bits, a, b)
+                self.plain_op(text, bits, &a, &b)
             }
             BinOpMir::And | BinOpMir::Or => {
                 Err(EmitError::mismatch("a logical operation on integers"))
@@ -1674,8 +1678,8 @@ impl<'m, 'v, 'w, 'a> FnEmitter<'m, 'v, 'w, 'a> {
         &mut self,
         text: &str,
         bits: u32,
-        a: Val<'v>,
-        b: Val<'v>,
+        a: &Val<'v>,
+        b: &Val<'v>,
     ) -> Result<Val<'v>, EmitError> {
         let reg = self.new_reg();
         self.w
@@ -1692,8 +1696,8 @@ impl<'m, 'v, 'w, 'a> FnEmitter<'m, 'v, 'w, 'a> {
         code: u8,
         signed: bool,
         bits: u32,
-        a: Val<'v>,
-        b: Val<'v>,
+        a: &Val<'v>,
+        b: &Val<'v>,
         reason: TrapReason,
     ) -> Result<Val<'v>, EmitError> {
         let marker = if signed { "s" } else { "u" };
@@ -1818,8 +1822,8 @@ impl<'m, 'v, 'w, 'a> FnEmitter<'m, 'v, 'w, 'a> {
                 1,
                 kind.is_signed(),
                 kind.bits(),
-                Val::Int(0),
-                val,
+                &Val::Int(0),
+                &val,
                 TrapReason::IntegerOverflow,
             ),
             (UnOpMir::Neg, TyFacts::Float(kind)) => {
@@ -2113,7 +2117,7 @@ impl<'m, 'v, 'w, 'a> FnEmitter<'m, 'v, 'w, 'a> {
                          i32 0, i32 {index}",
                         self.view.def_name(*adt)
                     ))?;
-                    self.store_typed(field_ty, val, Addr::Reg(field_addr))?;
+                    self.store_typed(field_ty, &val, &Addr::Reg(field_addr))?;
                 }
             }
             Aggregate::Variant { adt, variant, .. } => {
@@ -2148,7 +2152,7 @@ impl<'m, 'v, 'w, 'a> FnEmitter<'m, 'v, 'w, 'a> {
                          i64 0, i64 {offset}",
                         layout.buffer
                     ))?;
-                    self.store_typed(field_ty, val, Addr::Reg(field_addr))?;
+                    self.store_typed(field_ty, &val, &Addr::Reg(field_addr))?;
                 }
             }
             Aggregate::Tuple { .. } => {
@@ -2162,7 +2166,7 @@ impl<'m, 'v, 'w, 'a> FnEmitter<'m, 'v, 'w, 'a> {
                     ty_text(self.view, ty, &mut self.w)?;
                     self.w
                         .line(format_args!(", ptr {addr}, i32 0, i32 {index}"))?;
-                    self.store_typed(field_ty, val, Addr::Reg(field_addr))?;
+                    self.store_typed(field_ty, &val, &Addr::Reg(field_addr))?;
                 }
             }
             Aggregate::Array { .. } => {
@@ -2178,7 +2182,7 @@ impl<'m, 'v, 'w, 'a> FnEmitter<'m, 'v, 'w, 'a> {
                     ty_text(self.view, ty, &mut self.w)?;
                     self.w
                         .line(format_args!(", ptr {addr}, i64 0, i64 {index}"))?;
-                    self.store_typed(element, val, Addr::Reg(field_addr))?;
+                    self.store_typed(element, &val, &Addr::Reg(field_addr))?;
                 }
             }
             Aggregate::None => {
@@ -2211,36 +2215,7 @@ impl<'m, 'v, 'w, 'a> FnEmitter<'m, 'v, 'w, 'a> {
                 place,
                 targets,
                 fallback,
-            } => {
-                let ty = self.place_ty(*place)?;
-                let facts = facts_of(self.view, ty)?;
-                let TyFacts::Adt { def } = facts else {
-                    return Err(EmitError::mismatch("a variant switch on a non enum"));
-                };
-                let layout = enum_layout(self.view, def)?;
-                let val = self.discriminant_op(*place)?;
-                self.w
-                    .text(format_args!("  switch {} {val}, label ", layout.tag))?;
-                match fallback {
-                    Some(block) => self.w.text(format_args!("%bb{}", block.position()))?,
-                    None => {
-                        let id = self.reserve_unreachable()?;
-                        self.w.text(format_args!("%bbunsw{id}"))?;
-                    }
-                }
-                self.w.text(format_args!(" ["))?;
-                self.w.newline()?;
-                for (position, (_, target)) in self.body.bb_targets.iter_list(*targets).enumerate()
-                {
-                    self.w.line(format_args!(
-                        "    {} {}, label %bb{}",
-                        layout.tag,
-                        position,
-                        target.position()
-                    ))?;
-                }
-                self.w.line(format_args!("  ]"))
-            }
+            } => self.emit_switch_variant(*place, *targets, *fallback),
             TerminatorKind::SwitchInt {
                 operand,
                 targets,
@@ -2294,6 +2269,43 @@ impl<'m, 'v, 'w, 'a> FnEmitter<'m, 'v, 'w, 'a> {
         }
     }
 
+    /// Emits one variant switch terminator: the discriminant load, the
+    /// tag switch over the variant targets, and the synthesized
+    /// unreachable default when no fallback block exists.
+    fn emit_switch_variant(
+        &mut self,
+        place: PlaceId,
+        targets: List<BbId>,
+        fallback: Option<BbId>,
+    ) -> Result<(), EmitError> {
+        let ty = self.place_ty(place)?;
+        let facts = facts_of(self.view, ty)?;
+        let TyFacts::Adt { def } = facts else {
+            return Err(EmitError::mismatch("a variant switch on a non enum"));
+        };
+        let layout = enum_layout(self.view, def)?;
+        let val = self.discriminant_op(place)?;
+        self.w
+            .text(format_args!("  switch {} {val}, label ", layout.tag))?;
+        if let Some(block) = fallback {
+            self.w.text(format_args!("%bb{}", block.position()))?;
+        } else {
+            let id = self.reserve_unreachable()?;
+            self.w.text(format_args!("%bbunsw{id}"))?;
+        }
+        self.w.text(format_args!(" ["))?;
+        self.w.newline()?;
+        for (position, (_, target)) in self.body.bb_targets.iter_list(targets).enumerate() {
+            self.w.line(format_args!(
+                "    {} {}, label %bb{}",
+                layout.tag,
+                position,
+                target.position()
+            ))?;
+        }
+        self.w.line(format_args!("  ]"))
+    }
+
     /// Emits one call. Static calls to monomorphized functions of the
     /// module lower to direct `call` instructions; builtin, intrinsic,
     /// virtual, and iterator calls are the next chunk. Arguments and
@@ -2311,8 +2323,7 @@ impl<'m, 'v, 'w, 'a> FnEmitter<'m, 'v, 'w, 'a> {
         // register carried function value keeps the call opaque, so it
         // stays unsupported in this version.
         let id = match callee {
-            CalleeMir::Mono(id) => *id,
-            CalleeMir::FnRef(Operand::Const(Const::FnRef(id))) => *id,
+            CalleeMir::Mono(id) | CalleeMir::FnRef(Operand::Const(Const::FnRef(id))) => *id,
             _ => {
                 return Err(EmitError::unsupported(
                     "builtin, intrinsic, virtual, and iterator calls",
@@ -2367,7 +2378,7 @@ impl<'m, 'v, 'w, 'a> FnEmitter<'m, 'v, 'w, 'a> {
         self.w.line(format_args!(")"))?;
         if !unit {
             let reg = self.reg - 1;
-            self.store_val(destination, Val::Reg(reg))?;
+            self.store_val(destination, &Val::Reg(reg))?;
         }
         self.w
             .line(format_args!("  br label %bb{}", next.position()))
@@ -2557,7 +2568,7 @@ mod tests {
 
         fn adt_field(&self, def: DefIdRef, index: u32) -> Option<(Symbol, TyId)> {
             match (def, index) {
-                (7, 0) | (7, 1) => Some((Symbol::from_ordinal(index), TyId::from_position(0))),
+                (7, 0 | 1) => Some((Symbol::from_ordinal(index), TyId::from_position(0))),
                 _ => None,
             }
         }

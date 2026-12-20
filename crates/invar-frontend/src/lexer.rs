@@ -1519,7 +1519,7 @@ impl<'a> Lexer<'a> {
     /// the byte after the apostrophe can begin an identifier.
     fn at_lifetime_start(&self) -> bool {
         match self.peek_at(1) {
-            Some(b'_') | Some(b'a'..=b'z') | Some(b'A'..=b'Z') => true,
+            Some(b'_' | b'a'..=b'z' | b'A'..=b'Z') => true,
             Some(byte) if byte >= 0x80 => self
                 .source
                 .get(self.pos + 1..)

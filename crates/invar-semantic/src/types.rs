@@ -569,7 +569,10 @@ impl TyArena {
     /// Returns [`ArenaError`] when arena capacity is exhausted.
     pub fn fn_ptr(&mut self, params: &[TyId], result: TyId) -> Result<TyId, ArenaError> {
         let list = self.push_list(params)?;
-        self.intern(Ty::FnPtr { params: list, result })
+        self.intern(Ty::FnPtr {
+            params: list,
+            result,
+        })
     }
 
     /// Returns the type of an identifier.
@@ -602,9 +605,21 @@ impl TyArena {
         self.lists.iter_list(list)
     }
 
-
-
     /// Appends elements to the list arena and builds a list handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`ArenaError`] reported by the list arena while
+    /// appending: either the allocator failed, or the dense index space
+    /// of the arena was exhausted. Elements appended before the failure
+    /// remain in the arena; no list handle is built for them.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `elements.len()` does not fit in `u32`, because the
+    /// returned handle records the element count as a `u32`. The compiler
+    /// front end never builds lists that long, so this is a defensive
+    /// limit rather than a reachable condition.
     pub fn push_list(&mut self, elements: &[TyId]) -> Result<List<TyId>, ArenaError> {
         let start = self.lists.next_index();
         for element in elements {
@@ -966,19 +981,44 @@ pub fn ty_eq_mod_regions(a: TyId, b: TyId, arena: &TyArena) -> bool {
                 length: bl,
             },
         ) => al == bl && ty_eq_mod_regions(*ae, *be, arena),
-        (Ty::Ref { mutable: am, inner: left_inner, .. }, Ty::Ref { mutable: bm, inner: right_inner, .. }) => {
-            am == bm && ty_eq_mod_regions(*left_inner, *right_inner, arena)
-        }
+        (
+            Ty::Ref {
+                mutable: am,
+                inner: left_inner,
+                ..
+            },
+            Ty::Ref {
+                mutable: bm,
+                inner: right_inner,
+                ..
+            },
+        ) => am == bm && ty_eq_mod_regions(*left_inner, *right_inner, arena),
         (Ty::Tuple(a), Ty::Tuple(b)) => args_eq_mod_regions(*a, *b, arena),
         (Ty::Adt { adt: aa, args: xa }, Ty::Adt { adt: ba, args: xb }) => {
             aa == ba && args_eq_mod_regions(*xa, *xb, arena)
         }
-        (Ty::Builtin { id: left_id, args: xa, .. }, Ty::Builtin { id: right_id, args: xb, .. }) => {
-            left_id == right_id && args_eq_mod_regions(*xa, *xb, arena)
-        }
-        (Ty::Dyn { trait_def: at, args: xa }, Ty::Dyn { trait_def: bt, args: xb }) => {
-            at == bt && args_eq_mod_regions(*xa, *xb, arena)
-        }
+        (
+            Ty::Builtin {
+                id: left_id,
+                args: xa,
+                ..
+            },
+            Ty::Builtin {
+                id: right_id,
+                args: xb,
+                ..
+            },
+        ) => left_id == right_id && args_eq_mod_regions(*xa, *xb, arena),
+        (
+            Ty::Dyn {
+                trait_def: at,
+                args: xa,
+            },
+            Ty::Dyn {
+                trait_def: bt,
+                args: xb,
+            },
+        ) => at == bt && args_eq_mod_regions(*xa, *xb, arena),
         (Ty::Fn { def: a }, Ty::Fn { def: b }) => a == b,
         (
             Ty::FnPtr {
@@ -1283,7 +1323,6 @@ impl AdtLayoutTable {
     /// The payload list of a variant is backed by the payload arena of
     /// this table, never by the type arena of the session, so callers
     /// must read the list through this accessor.
-    #[must_use]
     pub fn variant_payloads(&self, variant: &AdtVariantLayout) -> impl Iterator<Item = TyId> + '_ {
         self.payloads.iter_list(variant.payload).map(|(_, ty)| *ty)
     }
@@ -1876,8 +1915,7 @@ mod tests {
         out.clear();
         let unit = arena.intern(Ty::Unit).expect("interns");
         let unit_result = arena.fn_ptr(&[i32_ty, bool_ty], unit).expect("interns");
-        render_ty(unit_result, &arena, &interner, &program, &mut out)
-            .expect("renders");
+        render_ty(unit_result, &arena, &interner, &program, &mut out).expect("renders");
         assert_eq!(out, "fn(i32, bool) -> ()");
     }
 

@@ -2022,11 +2022,8 @@ impl Parser<'_> {
             match self.kind() {
                 TokenKind::Keyword(Keyword::Let) => {
                     let stmt = self.parse_let_stmt()?;
-                    if count == stmts.len() {
-                        return Err(self.statement_bound(start.to(self.prev_span)));
-                    }
-                    stmts[count] = Some(stmt);
-                    count += 1;
+                    let span = start.to(self.prev_span);
+                    count = self.buffer_stmt(&mut stmts, count, stmt, span)?;
                 }
                 TokenKind::Keyword(
                     Keyword::Fn
@@ -2079,11 +2076,7 @@ impl Parser<'_> {
                             },
                             span,
                         };
-                        if count == stmts.len() {
-                            return Err(self.statement_bound(span));
-                        }
-                        stmts[count] = Some(stmt);
-                        count += 1;
+                        count = self.buffer_stmt(&mut stmts, count, stmt, span)?;
                     } else if self.at_punct(Punct::RBrace) {
                         tail = Some(expr);
                     } else if Self::is_block_like_expr(&fetched(&self.exprs, expr).kind) {
@@ -2097,11 +2090,7 @@ impl Parser<'_> {
                             },
                             span,
                         };
-                        if count == stmts.len() {
-                            return Err(self.statement_bound(span));
-                        }
-                        stmts[count] = Some(stmt);
-                        count += 1;
+                        count = self.buffer_stmt(&mut stmts, count, stmt, span)?;
                     } else {
                         return Err(self.expected("`;` or `}` after the expression"));
                     }
@@ -2109,12 +2098,55 @@ impl Parser<'_> {
             }
         }
         let span = start.to(self.prev_span);
+        self.write_block(&stmts, count, tail, span)
+    }
+
+    /// Buffers one parsed statement and returns the raised count.
+    ///
+    /// # Errors
+    ///
+    /// Returns the modeled statement bound of the block as rule 222
+    /// when the buffer is full.
+    fn buffer_stmt(
+        &mut self,
+        stmts: &mut [Option<Stmt>; MAX_BLOCK_STMTS],
+        count: usize,
+        stmt: Stmt,
+        span: Span,
+    ) -> Result<usize, Bail> {
+        if count == stmts.len() {
+            return Err(self.statement_bound(span));
+        }
+        stmts[count] = Some(stmt);
+        Ok(count + 1)
+    }
+
+    /// Writes the buffered statements into the arena and registers the
+    /// block.
+    ///
+    /// # How It Works
+    ///
+    /// The buffered statements land in the statement arena as one
+    /// dense run at the recorded start, and the block row references
+    /// the run with its length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Bail::Exhausted`] when the statement arena or the
+    /// block arena rejects the row.
+    fn write_block(
+        &mut self,
+        stmts: &[Option<Stmt>; MAX_BLOCK_STMTS],
+        count: usize,
+        tail: Option<ExprId>,
+        span: Span,
+    ) -> Result<BlockId, Bail> {
         let stmt_start = self.stmts.next_index();
-        for position in 0..count {
+        for slot in stmts.iter().take(count) {
             // A buffered slot is always written before the bound test
             // raises, so the placeholder never reaches the arena; the
             // fallback keeps the arena push total over future changes.
-            let stmt = stmts[position].unwrap_or(Stmt {
+            let stmt = (*slot).unwrap_or(Stmt {
                 kind: StmtKind::ExprStmt {
                     expr: ExprId::from_position(0),
                     has_semicolon: true,
@@ -2138,7 +2170,7 @@ impl Parser<'_> {
         self.syntax_error(
             222,
             span,
-            format_args!("a block holds more than {} statements", MAX_BLOCK_STMTS),
+            format_args!("a block holds more than {MAX_BLOCK_STMTS} statements"),
         )
     }
 

@@ -60,7 +60,7 @@
 
 use core::fmt;
 use core::fmt::Write as _;
-use invar_arena::{Arena, ArenaError, ArenaWriter, Bytes, Index, List, Range};
+use invar_arena::{Arena, ArenaError, Bytes, Index, List, Range};
 
 /// Identifies one registered source file.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -735,7 +735,7 @@ mod tests {
             .render(&sources, &mut rendered)
             .expect("render succeeds");
         assert_eq!(rendered.matches("problem 19 with").count(), 1);
-        assert_eq!(rendered.matches("`").count(), 40);
+        assert_eq!(rendered.matches('`').count(), 40);
     }
 
     /// Messages beyond the buffer bound are truncated with an ellipsis

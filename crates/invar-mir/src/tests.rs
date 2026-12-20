@@ -18,11 +18,11 @@
 //! and expression lowering.
 
 use invar_arena::{Arena, Index, List, Range, Symbol};
-use invar_diagnostics::{Diagnostics, FileId, Reported, Span};
-use invar_semantic::typecheck::{ConstValue, LocalDecl, TypedBody, TypedBlock};
+use invar_diagnostics::{Diagnostics, FileId, Span};
+use invar_semantic::typecheck::{ConstValue, LocalDecl, TypedBlock, TypedBody};
 use invar_semantic::types::Ty;
 
-use crate::lower::{lower_program, TypedProgramView};
+use crate::lower::{TypedProgramView, lower_program};
 use crate::mir::{DefIdRef, MirBody, MirModule, TerminatorKind, TyId};
 
 /// The definition presented as the entry point.
@@ -99,6 +99,14 @@ impl TypedProgramView for StubView {
         None
     }
 
+    fn trait_method_target(&self, _method_def: DefIdRef, _receiver: TyId) -> Option<DefIdRef> {
+        None
+    }
+
+    fn trait_first_method(&self, _trait_def: DefIdRef) -> Option<DefIdRef> {
+        None
+    }
+
     fn constant(&self, _position: u32) -> Option<ConstValue> {
         None
     }
@@ -118,7 +126,6 @@ impl TypedProgramView for StubView {
     fn usize_ty(&self) -> TyId {
         TyId::from_position(0)
     }
-
 
     fn ty_kind(&self, _ty: TyId) -> Option<&Ty> {
         None

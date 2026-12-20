@@ -101,11 +101,11 @@ use invar_arena::{Arena, Bytes, Index, List, Range, Symbol};
 use invar_diagnostics::Span;
 
 /// Re-exported so downstream crates need a single import path for the
-/// intrinsic operation identifiers of the semantic stage.
-pub use invar_semantic::typecheck::IntrinsicId;
-/// Re-exported so downstream crates need a single import path for the
 /// builtin function identifiers of the semantic stage.
 pub use invar_semantic::builtins::BuiltinFn;
+/// Re-exported so downstream crates need a single import path for the
+/// intrinsic operation identifiers of the semantic stage.
+pub use invar_semantic::typecheck::IntrinsicId;
 /// Re-exported so downstream crates need a single import path for the
 /// floating point type identifiers of the semantic stage.
 pub use invar_semantic::types::FloatTy;
@@ -583,7 +583,7 @@ impl MirBody {
     /// is a valid placeholder used while a real body is still being
     /// lowered and is replaced before the module is returned.
     pub(crate) fn placeholder(span: Span) -> Self {
-        let mut insts = Arena::new();
+        let insts = Arena::new();
         let mut blocks = Arena::new();
         let statements = List::from_positions(insts.next_index(), 0);
         let entry = blocks

@@ -472,8 +472,16 @@ fn inherent_self_matches(registered: TyId, query: TyId, arena: &TyArena) -> bool
     if ty_eq(registered, query, arena) {
         return true;
     }
-    let (Some(Ty::Adt { adt: declared, args: declared_args }), Some(Ty::Adt { adt: found, args: found_args })) =
-        (arena.get(registered), arena.get(query))
+    let (
+        Some(Ty::Adt {
+            adt: declared,
+            args: declared_args,
+        }),
+        Some(Ty::Adt {
+            adt: found,
+            args: found_args,
+        }),
+    ) = (arena.get(registered), arena.get(query))
     else {
         return false;
     };

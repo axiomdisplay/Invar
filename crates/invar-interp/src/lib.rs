@@ -493,11 +493,11 @@ enum Value {
     /// An array with its elements in order.
     Array(Box<[Value]>),
     /// A modeled vector.
-    VecValue(VecVal),
+    Vec(VecVal),
     /// A modeled owned string.
-    StringValue(StringVal),
+    String(StringVal),
     /// A modeled boxed value.
-    BoxValue(BoxVal),
+    Box(BoxVal),
     /// A `&dyn Trait` pair: the data reference and the vtable
     /// identifier, which is the trait definition of the erased trait.
     DynPair {
@@ -766,33 +766,30 @@ impl<'m, 'h> Machine<'m, 'h> {
             }
             position += 1;
         }
-        let (base, capacity) = match found {
-            Some(pair) => {
-                // Remove the chunk by swapping it with the stack top.
-                let top = self.free_depth - 1;
-                let moved = *self
+        let (base, capacity) = if let Some(pair) = found {
+            // Remove the chunk by swapping it with the stack top.
+            let top = self.free_depth - 1;
+            let moved = *self
+                .bases
+                .get(Index::<Chunk>::from_position(position))
+                .ok_or_else(|| internal("the free chunk list is inconsistent"))?;
+            if top != position {
+                let top_slot = self
                     .bases
-                    .get(Index::<Chunk>::from_position(position))
+                    .get_mut(Index::<Chunk>::from_position(top))
                     .ok_or_else(|| internal("the free chunk list is inconsistent"))?;
-                if top != position {
-                    let top_slot = self
-                        .bases
-                        .get_mut(Index::<Chunk>::from_position(top))
-                        .ok_or_else(|| internal("the free chunk list is inconsistent"))?;
-                    *top_slot = moved;
-                }
-                self.free_depth -= 1;
-                pair
+                *top_slot = moved;
             }
-            None => {
-                let base = self.cells.len();
-                for _ in 0..needed {
-                    self.cells
-                        .try_push(Slot::dead())
-                        .map_err(|_| internal("the modeled storage arena is exhausted"))?;
-                }
-                (base, needed)
+            self.free_depth -= 1;
+            pair
+        } else {
+            let base = self.cells.len();
+            for _ in 0..needed {
+                self.cells
+                    .try_push(Slot::dead())
+                    .map_err(|_| internal("the modeled storage arena is exhausted"))?;
             }
+            (base, needed)
         };
         // Reused chunks may hold stale values; every slot starts dead.
         for offset in 0..needed {
@@ -829,12 +826,13 @@ impl<'m, 'h> Machine<'m, 'h> {
 
     /// Returns the cell identifier of one local of the active frame.
     fn cell_id(&self, base: u32, local: LocalId) -> Result<CellId, InterpError> {
-        let position = u64::from(base) + u64::from(local);
-        if position >= u64::from(self.cells.len()) {
+        let Some(position) = base.checked_add(local) else {
+            return Err(internal("a local outside the modeled storage"));
+        };
+        if position >= self.cells.len() {
             return Err(internal("a local outside the modeled storage"));
         }
-        // The bound check proved that the position fits the arena.
-        Ok(Index::<Slot>::from_position(position as u32))
+        Ok(Index::<Slot>::from_position(position))
     }
 
     /// Enters one function: acquires the local chunk, evaluates the
@@ -984,10 +982,7 @@ impl<'m, 'h> Machine<'m, 'h> {
             .block(frame.block)
             .ok_or_else(|| internal("the active block is missing from the body"))?;
         if frame.pc < block.statements.len() {
-            let start = block
-                .statements
-                .start_position()
-                .map_or(0, |index| index.position());
+            let start = block.statements.start_position().map_or(0, Index::position);
             let position = start
                 .checked_add(frame.pc)
                 .ok_or_else(|| internal("a statement position beyond the body"))?;
@@ -1048,46 +1043,43 @@ impl<'m, 'h> Machine<'m, 'h> {
     fn exec_drop(&mut self, place: PlaceId) -> Result<bool, InterpError> {
         let destructor = self.destructor_of(place)?;
         let destroyed = self.take_place(place)?;
-        match destructor {
-            Some(function) => {
-                let body = self.body_of(function)?;
-                if body.params != 1 {
-                    return Err(internal("a destructor without its receiver parameter"));
-                }
-                if self.depth >= self.limits.frame_limit {
-                    return Err(InterpError::FrameLimitExceeded);
-                }
-                let cell = self.acquire_scratch()?;
-                self.write_at(cell, &[], destroyed)?;
-                let receiver = Value::Ref(RefVal {
-                    cell,
-                    path: Box::from([]),
-                    mutable: true,
+        if let Some(function) = destructor {
+            let body = self.body_of(function)?;
+            if body.params != 1 {
+                return Err(internal("a destructor without its receiver parameter"));
+            }
+            if self.depth >= self.limits.frame_limit {
+                return Err(InterpError::FrameLimitExceeded);
+            }
+            let cell = self.acquire_scratch()?;
+            self.write_at(cell, &[], destroyed)?;
+            let receiver = Value::Ref(RefVal {
+                cell,
+                path: Box::from([]),
+                mutable: true,
+            });
+            let (block, pc) = {
+                let frame = self.current_frame()?;
+                (frame.block, frame.pc)
+            };
+            let after = pc
+                .checked_add(1)
+                .ok_or_else(|| internal("a statement position beyond the body"))?;
+            {
+                let caller = self.current_frame_mut()?;
+                caller.resume = Some(Resume {
+                    destination: place,
+                    block,
+                    pc: after,
                 });
-                let (block, pc) = {
-                    let frame = self.current_frame()?;
-                    (frame.block, frame.pc)
-                };
-                let after = pc
-                    .checked_add(1)
-                    .ok_or_else(|| internal("a statement position beyond the body"))?;
-                {
-                    let caller = self.current_frame_mut()?;
-                    caller.resume = Some(Resume {
-                        destination: place,
-                        block,
-                        pc: after,
-                    });
-                    caller.pending_drop = Some(cell);
-                }
-                let no_arguments = List::from_positions(Index::<Operand>::from_position(0), 0);
-                self.push_frame_with_receiver(body, no_arguments, receiver)?;
-                Ok(true)
+                caller.pending_drop = Some(cell);
             }
-            None => {
-                self.destroy(destroyed);
-                Ok(false)
-            }
+            let no_arguments = List::from_positions(Index::<Operand>::from_position(0), 0);
+            self.push_frame_with_receiver(body, no_arguments, receiver)?;
+            Ok(true)
+        } else {
+            self.destroy(destroyed);
+            Ok(false)
         }
     }
 
@@ -1103,8 +1095,7 @@ impl<'m, 'h> Machine<'m, 'h> {
     fn destructor_of(&self, place: PlaceId) -> Result<Option<MonoFnId>, InterpError> {
         let resolution = self.resolve_place(place)?;
         let adt = match read_in_cells(&self.cells, resolution.cell, &resolution.path)? {
-            ReadCursor::One(Value::Struct { adt, .. })
-            | ReadCursor::One(Value::Enum { adt, .. }) => Some(adt),
+            ReadCursor::One(Value::Struct { adt, .. } | Value::Enum { adt, .. }) => Some(adt),
             _ => None,
         };
         match adt {
@@ -1181,11 +1172,8 @@ impl<'m, 'h> Machine<'m, 'h> {
                 fallback,
             } => {
                 let switched = self.read_place(place)?;
-                let variant = match switched {
-                    Value::Enum { variant, .. } => variant,
-                    _ => {
-                        return Err(internal("a variant switch on a value that is not an enum"));
-                    }
+                let Value::Enum { variant, .. } = switched else {
+                    return Err(internal("a variant switch on a value that is not an enum"));
                 };
                 let (body, _) = self.frame_ctx()?;
                 let index = usize::try_from(variant)
@@ -1230,13 +1218,10 @@ impl<'m, 'h> Machine<'m, 'h> {
                 // The function value operand names the callee: a call
                 // through a function pointer resolves the referenced
                 // function at call time and passes only the arguments.
-                let function = match self.eval_operand(value)? {
-                    Value::FnItem(function) => function,
-                    _ => {
-                        return Err(internal(
-                            "an indirect call on a value that is not a function reference",
-                        ));
-                    }
+                let Value::FnItem(function) = self.eval_operand(value)? else {
+                    return Err(internal(
+                        "an indirect call on a value that is not a function reference",
+                    ));
                 };
                 self.enter_function(function, args, destination, next)
             }
@@ -1338,8 +1323,8 @@ impl<'m, 'h> Machine<'m, 'h> {
             return Err(InterpError::FrameLimitExceeded);
         }
         {
-            let caller = self.current_frame_mut()?;
-            caller.resume = Some(Resume {
+            let caller_frame = self.current_frame_mut()?;
+            caller_frame.resume = Some(Resume {
                 destination,
                 block: next,
                 pc: 0,
@@ -1428,9 +1413,8 @@ impl<'m, 'h> Machine<'m, 'h> {
         };
         self.release_cells(base, capacity)?;
         self.depth -= 1;
-        let resume = match self.current_frame_mut()?.resume.take() {
-            Some(point) => point,
-            None => return Err(internal("a frame resumed without a pending call")),
+        let Some(resume) = self.current_frame_mut()?.resume.take() else {
+            return Err(internal("a frame resumed without a pending call"));
         };
         self.write_place(resume.destination, returned)?;
         {
@@ -1683,190 +1667,185 @@ impl<'m, 'h> Machine<'m, 'h> {
         builtin: BuiltinFn,
         args: List<Operand>,
     ) -> Result<Value, InterpError> {
+        if let BuiltinFn::Println = builtin {
+            let (body, _) = self.frame_ctx()?;
+            let value = self.eval_one(body, args)?;
+            let printed = render_value(self.module, &self.cells, &value)?;
+            let text = printed.as_str()?;
+            self.host.println(text);
+            return Ok(Value::Unit);
+        }
+        let values = self.eval_builtin_args(args)?;
         match builtin {
-            BuiltinFn::Println => {
-                let (body, _) = self.frame_ctx()?;
-                let value = self.eval_one(body, args)?;
-                let printed = render_value(self.module, &self.cells, &value)?;
-                let text = printed.as_str()?;
-                self.host.println(text);
-                Ok(Value::Unit)
-            }
-            BuiltinFn::FormatIn => {
-                let values = self.eval_builtin_args(args)?;
-                self.builtin_format_in(&values)
-            }
+            BuiltinFn::FormatIn => self.builtin_format_in(&values),
             BuiltinFn::SystemAllocatorNew => Ok(Value::Allocator),
-            BuiltinFn::LayoutNew => {
-                let values = self.eval_builtin_args(args)?;
-                let plan = constructor_args(&values, 2)?;
-                let (Value::Int { .. }, Value::Int { .. }) = (&plan[0], &plan[1]) else {
-                    return Err(internal("a layout without its two sizes"));
-                };
-                // The layout is a plain record with the sentinel
-                // definition identifier; no operation dispatches on it.
-                Ok(Value::Struct {
-                    adt: PRELUDE_ADT,
-                    fields: Box::from([plan[0].clone(), plan[1].clone()]),
-                })
-            }
-            BuiltinFn::VecNewIn => {
-                let values = self.eval_builtin_args(args)?;
-                let _plan = constructor_args(&values, 1)?;
-                Ok(Value::VecValue(VecVal {
-                    elements: Box::from([]),
-                    cap: 0,
-                }))
-            }
-            BuiltinFn::VecTryPush => {
-                let values = self.eval_builtin_args(args)?;
-                self.builtin_vec_try_push(&values)
-            }
-            BuiltinFn::VecTryReserve => {
-                let values = self.eval_builtin_args(args)?;
-                self.builtin_vec_try_reserve(&values)
-            }
-            BuiltinFn::VecLen => {
-                let values = self.eval_builtin_args(args)?;
-                let refer = receiver_ref(&values, "len")?;
-                let len = self.sequence_len(&refer)?;
-                Ok(Value::Int {
-                    bits: i128::try_from(len).unwrap_or(i128::MAX),
-                    ty: IntTy::Usize,
-                })
-            }
+            BuiltinFn::LayoutNew => builtin_layout(&values),
+            BuiltinFn::VecNewIn => builtin_vec_new(&values),
+            BuiltinFn::VecTryPush => self.builtin_vec_try_push(&values),
+            BuiltinFn::VecTryReserve => self.builtin_vec_try_reserve(&values),
+            BuiltinFn::VecLen => self.builtin_vec_len(&values),
             BuiltinFn::VecGet | BuiltinFn::VecGetMut => {
-                let values = self.eval_builtin_args(args)?;
                 self.builtin_vec_get(&values, builtin == BuiltinFn::VecGetMut)
             }
-            BuiltinFn::VecIter => {
-                let values = self.eval_builtin_args(args)?;
-                let refer = receiver_ref(&values, "iter")?;
-                let len = self.sequence_len(&refer)?;
-                Ok(Value::SliceIter {
-                    data: refer,
-                    pos: 0,
-                    end: len,
-                })
-            }
-            BuiltinFn::VecAsSlice => {
-                let values = self.eval_builtin_args(args)?;
-                let refer = receiver_ref(&values, "as_slice")?;
-                let len = self.sequence_len(&refer)?;
-                Ok(Value::FatRef { refer, len })
-            }
-            BuiltinFn::SliceIterFromArray => {
-                let values = self.eval_builtin_args(args)?;
-                self.builtin_slice_iter(&values)
-            }
-            BuiltinFn::SliceIterNext => {
-                let values = self.eval_builtin_args(args)?;
-                let refer = receiver_ref(&values, "next")?;
-                self.advance_iterator(&refer, true)
-            }
-            BuiltinFn::BoxNewIn => {
-                let values = self.eval_builtin_args(args)?;
-                let plan = constructor_args(&values, 2)?;
-                if !self.try_charge(BOX_BYTE_COST) {
-                    return Err(InterpError::ByteLimitExceeded);
-                }
-                Ok(Value::BoxValue(BoxVal {
-                    value: Box::new(plan[0].clone()),
-                    cost: BOX_BYTE_COST,
-                }))
-            }
-            BuiltinFn::StringFromStrIn => {
-                let values = self.eval_builtin_args(args)?;
-                let plan = constructor_args(&values, 2)?;
-                let bytes = self.string_bytes(&plan[0])?;
-                let len = u64::try_from(bytes.len())
-                    .map_err(|_| internal("a string length beyond the addressable range"))?;
-                let cap = self.charge_string(len)?;
-                match cap {
-                    Some(cap) => Ok(ok_value(Value::StringValue(StringVal {
-                        bytes: bytes.into_boxed_slice(),
-                        cap,
-                    }))),
-                    None => Ok(err_value()),
-                }
-            }
-            BuiltinFn::StringTryPushStr => {
-                let values = self.eval_builtin_args(args)?;
-                self.builtin_string_try_push_str(&values)
-            }
-            BuiltinFn::StringPushStr => {
-                let values = self.eval_builtin_args(args)?;
-                match self.builtin_string_try_push_str(&values)? {
-                    Value::Enum { variant: 0, .. } => Ok(Value::Unit),
-                    // The abstract machine models no recoverable
-                    // failure of the trapping append, so a growth the
-                    // modeled heap cannot serve is a defect.
-                    _ => Err(internal("a string growth beyond the modeled heap")),
-                }
-            }
-            BuiltinFn::StringAsStr => {
-                let values = self.eval_builtin_args(args)?;
-                let refer = receiver_ref(&values, "as_str")?;
-                let text = self.string_at(&refer)?;
-                let len = u64::try_from(text.bytes.len())
-                    .map_err(|_| internal("a string length beyond the addressable range"))?;
-                Ok(Value::FatRef { refer, len })
-            }
-            BuiltinFn::StringLen => {
-                let values = self.eval_builtin_args(args)?;
-                let refer = receiver_ref(&values, "len")?;
-                let text = self.string_at(&refer)?;
-                let len = u64::try_from(text.bytes.len())
-                    .map_err(|_| internal("a string length beyond the addressable range"))?;
-                Ok(Value::Int {
-                    bits: i128::try_from(len).unwrap_or(i128::MAX),
-                    ty: IntTy::Usize,
-                })
-            }
-            BuiltinFn::AtomicU64New => {
-                let values = self.eval_builtin_args(args)?;
-                let plan = constructor_args(&values, 1)?;
-                let stored = atomic_bits(&plan[0])?;
-                Ok(Value::Atomic(stored))
-            }
-            BuiltinFn::AtomicU64FetchAdd => {
-                let values = self.eval_builtin_args(args)?;
-                let refer = exclusive_ref(&values, "fetch_add")?;
-                if values.len() < 2 {
-                    return Err(internal("a call with an unexpected argument count"));
-                }
-                let delta = atomic_bits(&values[1])?;
-                let current = self.atomic_at(&refer)?;
-                self.write_at(
-                    refer.cell,
-                    &refer.path,
-                    Value::Atomic(current.wrapping_add(delta)),
-                )?;
-                Ok(Value::Int {
-                    bits: i128::from(current),
-                    ty: IntTy::U64,
-                })
-            }
-            BuiltinFn::AtomicU64Load => {
-                let values = self.eval_builtin_args(args)?;
-                let refer = receiver_ref(&values, "load")?;
-                let current = self.atomic_at(&refer)?;
-                Ok(Value::Int {
-                    bits: i128::from(current),
-                    ty: IntTy::U64,
-                })
-            }
-            BuiltinFn::AtomicU64Store => {
-                let values = self.eval_builtin_args(args)?;
-                let refer = exclusive_ref(&values, "store")?;
-                if values.len() < 2 {
-                    return Err(internal("a call with an unexpected argument count"));
-                }
-                let stored = atomic_bits(&values[1])?;
-                self.write_at(refer.cell, &refer.path, Value::Atomic(stored))?;
-                Ok(Value::Unit)
-            }
+            BuiltinFn::VecIter => self.builtin_vec_iter(&values),
+            BuiltinFn::VecAsSlice => self.builtin_vec_as_slice(&values),
+            BuiltinFn::SliceIterFromArray => self.builtin_slice_iter(&values),
+            BuiltinFn::SliceIterNext => self.builtin_slice_iter_next(&values),
+            BuiltinFn::BoxNewIn => self.builtin_box_new(&values),
+            BuiltinFn::StringFromStrIn => self.builtin_string_from_str(&values),
+            BuiltinFn::StringTryPushStr => self.builtin_string_try_push_str(&values),
+            BuiltinFn::StringPushStr => self.builtin_string_push(&values),
+            BuiltinFn::StringAsStr => self.builtin_string_as_str(&values),
+            BuiltinFn::StringLen => self.builtin_string_len(&values),
+            BuiltinFn::AtomicU64New => builtin_atomic_new(&values),
+            BuiltinFn::AtomicU64FetchAdd => self.builtin_atomic_fetch_add(&values),
+            BuiltinFn::AtomicU64Load => self.builtin_atomic_load(&values),
+            BuiltinFn::AtomicU64Store => self.builtin_atomic_store(&values),
+            // The println form returned before the argument evaluation
+            // above, so this arm names an impossible routing.
+            BuiltinFn::Println => Err(internal("a println builtin past its argument path")),
         }
+    }
+
+    /// Executes `len`: answers the element count of the receiver
+    /// sequence as a usize value.
+    fn builtin_vec_len(&mut self, values: &[Value]) -> Result<Value, InterpError> {
+        let refer = receiver_ref(values, "len")?;
+        let len = self.sequence_len(&refer)?;
+        Ok(Value::Int {
+            bits: i128::from(len),
+            ty: IntTy::Usize,
+        })
+    }
+
+    /// Executes `iter`: builds one slice iterator over the receiver
+    /// sequence reference.
+    fn builtin_vec_iter(&mut self, values: &[Value]) -> Result<Value, InterpError> {
+        let refer = receiver_ref(values, "iter")?;
+        let len = self.sequence_len(&refer)?;
+        Ok(Value::SliceIter {
+            data: refer,
+            pos: 0,
+            end: len,
+        })
+    }
+
+    /// Executes `as_slice`: answers the fat reference of the receiver
+    /// sequence with its length.
+    fn builtin_vec_as_slice(&mut self, values: &[Value]) -> Result<Value, InterpError> {
+        let refer = receiver_ref(values, "as_slice")?;
+        let len = self.sequence_len(&refer)?;
+        Ok(Value::FatRef { refer, len })
+    }
+
+    /// Executes the iterator `next`: advances the receiver iterator.
+    fn builtin_slice_iter_next(&mut self, values: &[Value]) -> Result<Value, InterpError> {
+        let refer = receiver_ref(values, "next")?;
+        self.advance_iterator(&refer, true)
+    }
+
+    /// Executes `box_new_in`: charges the boxed byte cost and boxes the
+    /// value of one plan argument.
+    fn builtin_box_new(&mut self, values: &[Value]) -> Result<Value, InterpError> {
+        let plan = constructor_args(values, 2)?;
+        if !self.try_charge(BOX_BYTE_COST) {
+            return Err(InterpError::ByteLimitExceeded);
+        }
+        Ok(Value::Box(BoxVal {
+            value: Box::new(plan[0].clone()),
+            cost: BOX_BYTE_COST,
+        }))
+    }
+
+    /// Executes `from_str_in`: builds the modeled string of the format
+    /// plan and answers the prelude result of the growth charge.
+    fn builtin_string_from_str(&mut self, values: &[Value]) -> Result<Value, InterpError> {
+        let plan = constructor_args(values, 2)?;
+        let bytes = self.string_bytes(&plan[0])?;
+        let len = u64::try_from(bytes.len())
+            .map_err(|_| internal("a string length beyond the addressable range"))?;
+        let cap = self.charge_string(len);
+        match cap {
+            Some(cap) => Ok(ok_value(Value::String(StringVal {
+                bytes: bytes.into_boxed_slice(),
+                cap,
+            }))),
+            None => Ok(err_value()),
+        }
+    }
+
+    /// Executes the trapping `push_str`: the abstract machine models no
+    /// recoverable failure of the trapping append, so a growth the
+    /// modeled heap cannot serve is a defect.
+    fn builtin_string_push(&mut self, values: &[Value]) -> Result<Value, InterpError> {
+        match self.builtin_string_try_push_str(values)? {
+            Value::Enum { variant: 0, .. } => Ok(Value::Unit),
+            _ => Err(internal("a string growth beyond the modeled heap")),
+        }
+    }
+
+    /// Executes `as_str`: answers the fat reference of the receiver
+    /// string with its length.
+    fn builtin_string_as_str(&mut self, values: &[Value]) -> Result<Value, InterpError> {
+        let refer = receiver_ref(values, "as_str")?;
+        let text = self.string_at(&refer)?;
+        let len = u64::try_from(text.bytes.len())
+            .map_err(|_| internal("a string length beyond the addressable range"))?;
+        Ok(Value::FatRef { refer, len })
+    }
+
+    /// Executes the string `len`: answers the byte count of the
+    /// receiver string as a usize value.
+    fn builtin_string_len(&mut self, values: &[Value]) -> Result<Value, InterpError> {
+        let refer = receiver_ref(values, "len")?;
+        let text = self.string_at(&refer)?;
+        let len = u64::try_from(text.bytes.len())
+            .map_err(|_| internal("a string length beyond the addressable range"))?;
+        Ok(Value::Int {
+            bits: i128::from(len),
+            ty: IntTy::Usize,
+        })
+    }
+
+    /// Executes `fetch_add`: adds the delta to the receiver atomic and
+    /// answers the previous value.
+    fn builtin_atomic_fetch_add(&mut self, values: &[Value]) -> Result<Value, InterpError> {
+        let refer = exclusive_ref(values, "fetch_add")?;
+        if values.len() < 2 {
+            return Err(internal("a call with an unexpected argument count"));
+        }
+        let delta = atomic_bits(&values[1])?;
+        let current = self.atomic_at(&refer)?;
+        self.write_at(
+            refer.cell,
+            &refer.path,
+            Value::Atomic(current.wrapping_add(delta)),
+        )?;
+        Ok(Value::Int {
+            bits: i128::from(current),
+            ty: IntTy::U64,
+        })
+    }
+
+    /// Executes `load`: answers the value of the receiver atomic.
+    fn builtin_atomic_load(&mut self, values: &[Value]) -> Result<Value, InterpError> {
+        let refer = receiver_ref(values, "load")?;
+        let current = self.atomic_at(&refer)?;
+        Ok(Value::Int {
+            bits: i128::from(current),
+            ty: IntTy::U64,
+        })
+    }
+
+    /// Executes `store`: writes the value into the receiver atomic.
+    fn builtin_atomic_store(&mut self, values: &[Value]) -> Result<Value, InterpError> {
+        let refer = exclusive_ref(values, "store")?;
+        if values.len() < 2 {
+            return Err(internal("a call with an unexpected argument count"));
+        }
+        let stored = atomic_bits(&values[1])?;
+        self.write_at(refer.cell, &refer.path, Value::Atomic(stored))?;
+        Ok(Value::Unit)
     }
 
     /// Executes `try_push`: grows the element buffer of the receiver
@@ -1893,7 +1872,7 @@ impl<'m, 'h> Machine<'m, 'h> {
             elements: elements.into_boxed_slice(),
             cap: grown,
         };
-        self.write_at(refer.cell, &refer.path, Value::VecValue(updated))?;
+        self.write_at(refer.cell, &refer.path, Value::Vec(updated))?;
         Ok(ok_value(Value::Unit))
     }
 
@@ -1925,7 +1904,7 @@ impl<'m, 'h> Machine<'m, 'h> {
             elements: container.elements,
             cap: grown,
         };
-        self.write_at(refer.cell, &refer.path, Value::VecValue(updated))?;
+        self.write_at(refer.cell, &refer.path, Value::Vec(updated))?;
         Ok(ok_value(Value::Unit))
     }
 
@@ -1981,7 +1960,7 @@ impl<'m, 'h> Machine<'m, 'h> {
             bytes: bytes.into_boxed_slice(),
             cap: grown,
         };
-        self.write_at(refer.cell, &refer.path, Value::StringValue(updated))?;
+        self.write_at(refer.cell, &refer.path, Value::String(updated))?;
         Ok(ok_value(Value::Unit))
     }
 
@@ -2055,8 +2034,8 @@ impl<'m, 'h> Machine<'m, 'h> {
         }
         let len = u64::try_from(rendered.len())
             .map_err(|_| internal("a string length beyond the addressable range"))?;
-        match self.charge_string(len)? {
-            Some(cap) => Ok(ok_value(Value::StringValue(StringVal {
+        match self.charge_string(len) {
+            Some(cap) => Ok(ok_value(Value::String(StringVal {
                 bytes: rendered.into_boxed_slice(),
                 cap,
             }))),
@@ -2067,30 +2046,29 @@ impl<'m, 'h> Machine<'m, 'h> {
     /// Charges the buffer capacity of one fresh string of `len` bytes
     /// and returns it, or `None` when the charge leaves the byte
     /// limit.
-    fn charge_string(&mut self, len: u64) -> Result<Option<u64>, InterpError> {
+    fn charge_string(&mut self, len: u64) -> Option<u64> {
         let cap = grow_capacity(0, len);
         if self.try_charge(cap) {
-            Ok(Some(cap))
+            Some(cap)
         } else {
-            Ok(None)
+            None
         }
     }
 
     /// Charges grown modeled heap bytes and reports whether the charge
     /// fit the byte limit.
     fn try_charge(&mut self, count: u64) -> bool {
-        match self.limits.max_bytes {
-            Some(max) => match self.bytes_live.checked_add(count) {
+        if let Some(max) = self.limits.max_bytes {
+            match self.bytes_live.checked_add(count) {
                 Some(total) if total <= max => {
                     self.bytes_live = total;
                     true
                 }
                 _ => false,
-            },
-            None => {
-                self.bytes_live = self.bytes_live.saturating_add(count);
-                true
             }
+        } else {
+            self.bytes_live = self.bytes_live.saturating_add(count);
+            true
         }
     }
 
@@ -2111,7 +2089,7 @@ impl<'m, 'h> Machine<'m, 'h> {
     /// receiver reference.
     fn vec_at(&self, refer: &RefVal) -> Result<VecVal, InterpError> {
         match self.value_at(refer.cell, &refer.path)? {
-            Value::VecValue(container) => Ok(container),
+            Value::Vec(container) => Ok(container),
             _ => Err(internal(
                 "a vector operation on a value that is not a vector",
             )),
@@ -2122,7 +2100,7 @@ impl<'m, 'h> Machine<'m, 'h> {
     /// receiver reference.
     fn string_at(&self, refer: &RefVal) -> Result<StringVal, InterpError> {
         match self.value_at(refer.cell, &refer.path)? {
-            Value::StringValue(text) => Ok(text),
+            Value::String(text) => Ok(text),
             _ => Err(internal(
                 "a string operation on a value that is not a string",
             )),
@@ -2133,8 +2111,9 @@ impl<'m, 'h> Machine<'m, 'h> {
     /// of one receiver reference: a modeled vector or a fixed array.
     fn sequence_len(&self, refer: &RefVal) -> Result<u64, InterpError> {
         let len = match read_in_cells(&self.cells, refer.cell, &refer.path)? {
-            ReadCursor::One(Value::Array(elements)) => elements.len(),
-            ReadCursor::One(Value::VecValue(VecVal { elements, .. })) => elements.len(),
+            ReadCursor::One(Value::Array(elements) | Value::Vec(VecVal { elements, .. })) => {
+                elements.len()
+            }
             _ => {
                 return Err(internal(
                     "a sequence operation on a value that is not a sequence",
@@ -2162,7 +2141,7 @@ impl<'m, 'h> Machine<'m, 'h> {
             Value::Ref(refer) | Value::FatRef { refer, .. } => {
                 match read_in_cells(&self.cells, refer.cell, &refer.path)? {
                     ReadCursor::One(Value::Str(range)) => self.range_bytes(*range),
-                    ReadCursor::One(Value::StringValue(text)) => Ok(text.bytes.to_vec()),
+                    ReadCursor::One(Value::String(text)) => Ok(text.bytes.to_vec()),
                     _ => Err(internal(
                         "a string operation on a value that is not a string",
                     )),
@@ -2218,33 +2197,6 @@ impl<'m, 'h> Machine<'m, 'h> {
     ) -> Result<Value, InterpError> {
         let (body, _) = self.frame_ctx()?;
         match intrinsic {
-            IntrinsicId::WrappingAdd => {
-                self.arith_intrinsic(ArithMode::Wrapping, BinOpMir::Add, body, args)
-            }
-            IntrinsicId::WrappingSub => {
-                self.arith_intrinsic(ArithMode::Wrapping, BinOpMir::Sub, body, args)
-            }
-            IntrinsicId::WrappingMul => {
-                self.arith_intrinsic(ArithMode::Wrapping, BinOpMir::Mul, body, args)
-            }
-            IntrinsicId::SaturatingAdd => {
-                self.arith_intrinsic(ArithMode::Saturating, BinOpMir::Add, body, args)
-            }
-            IntrinsicId::SaturatingSub => {
-                self.arith_intrinsic(ArithMode::Saturating, BinOpMir::Sub, body, args)
-            }
-            IntrinsicId::SaturatingMul => {
-                self.arith_intrinsic(ArithMode::Saturating, BinOpMir::Mul, body, args)
-            }
-            IntrinsicId::CheckedAdd => {
-                self.arith_intrinsic(ArithMode::Checked, BinOpMir::Add, body, args)
-            }
-            IntrinsicId::CheckedSub => {
-                self.arith_intrinsic(ArithMode::Checked, BinOpMir::Sub, body, args)
-            }
-            IntrinsicId::CheckedMul => {
-                self.arith_intrinsic(ArithMode::Checked, BinOpMir::Mul, body, args)
-            }
             IntrinsicId::CheckedTo(target) => {
                 let value = self.eval_one(body, args)?;
                 let (bits, _) = int_of(&value)?;
@@ -2272,58 +2224,34 @@ impl<'m, 'h> Machine<'m, 'h> {
                     ty: target,
                 })
             }
-            IntrinsicId::UnwrapOption => {
-                let value = self.eval_one(body, args)?;
-                match value {
-                    Value::Enum {
-                        variant: 0, fields, ..
-                    } => fields
-                        .first()
-                        .cloned()
-                        .ok_or_else(|| internal("an option payload without a value")),
-                    Value::Enum { variant: 1, .. } => Err(InterpError::UnwrapOnNone),
-                    _ => Err(internal("unwrap applied to a value that is not an option")),
-                }
-            }
-            IntrinsicId::UnwrapResult => {
-                let value = self.eval_one(body, args)?;
-                match value {
-                    Value::Enum {
-                        variant: 0, fields, ..
-                    } => fields
-                        .first()
-                        .cloned()
-                        .ok_or_else(|| internal("a result payload without a value")),
-                    Value::Enum { variant: 1, .. } => Err(InterpError::UnwrapOnErr),
-                    _ => Err(internal("unwrap applied to a value that is not a result")),
-                }
-            }
-            IntrinsicId::ExpectOption => {
-                let value = self.eval_one(body, args)?;
-                match value {
-                    Value::Enum {
-                        variant: 0, fields, ..
-                    } => fields
-                        .first()
-                        .cloned()
-                        .ok_or_else(|| internal("an option payload without a value")),
-                    Value::Enum { variant: 1, .. } => Err(InterpError::ExpectFailed),
-                    _ => Err(internal("expect applied to a value that is not an option")),
-                }
-            }
-            IntrinsicId::ExpectResult => {
-                let value = self.eval_one(body, args)?;
-                match value {
-                    Value::Enum {
-                        variant: 0, fields, ..
-                    } => fields
-                        .first()
-                        .cloned()
-                        .ok_or_else(|| internal("a result payload without a value")),
-                    Value::Enum { variant: 1, .. } => Err(InterpError::ExpectFailed),
-                    _ => Err(internal("expect applied to a value that is not a result")),
-                }
-            }
+            IntrinsicId::UnwrapOption => self.unwrap_intrinsic(
+                body,
+                args,
+                InterpError::UnwrapOnNone,
+                "an option payload without a value",
+                "unwrap applied to a value that is not an option",
+            ),
+            IntrinsicId::UnwrapResult => self.unwrap_intrinsic(
+                body,
+                args,
+                InterpError::UnwrapOnErr,
+                "a result payload without a value",
+                "unwrap applied to a value that is not a result",
+            ),
+            IntrinsicId::ExpectOption => self.unwrap_intrinsic(
+                body,
+                args,
+                InterpError::ExpectFailed,
+                "an option payload without a value",
+                "expect applied to a value that is not an option",
+            ),
+            IntrinsicId::ExpectResult => self.unwrap_intrinsic(
+                body,
+                args,
+                InterpError::ExpectFailed,
+                "a result payload without a value",
+                "expect applied to a value that is not a result",
+            ),
             IntrinsicId::SqrtF32 => self.float32_1(body, args, f32::sqrt),
             IntrinsicId::AbsF32 => self.float32_1(body, args, f32::abs),
             IntrinsicId::SqrtF64 => self.float64_1(body, args, f64::sqrt),
@@ -2336,6 +2264,46 @@ impl<'m, 'h> Machine<'m, 'h> {
             IntrinsicId::CeilF64 => self.float64_1(body, args, f64::ceil),
             IntrinsicId::RoundF64 => self.float64_1(body, args, f64::round),
             IntrinsicId::TruncF64 => self.float64_1(body, args, f64::trunc),
+            // The arithmetic kinds share one table: the execution mode
+            // and operation of the intrinsic resolve through it.
+            IntrinsicId::WrappingAdd
+            | IntrinsicId::WrappingSub
+            | IntrinsicId::WrappingMul
+            | IntrinsicId::SaturatingAdd
+            | IntrinsicId::SaturatingSub
+            | IntrinsicId::SaturatingMul
+            | IntrinsicId::CheckedAdd
+            | IntrinsicId::CheckedSub
+            | IntrinsicId::CheckedMul => {
+                let (mode, op) = arith_of(intrinsic)
+                    .ok_or_else(|| internal("an arithmetic intrinsic outside the table"))?;
+                self.arith_intrinsic(mode, op, body, args)
+            }
+        }
+    }
+
+    /// Unwraps the payload of one unwrap or expect intrinsic: the
+    /// carrying variant yields its first field, the empty variant
+    /// traps with the given error, and every other value is an
+    /// internal defect.
+    fn unwrap_intrinsic(
+        &mut self,
+        body: &'m MirBody,
+        args: List<Operand>,
+        empty: InterpError,
+        payload_defect: &'static str,
+        applied_defect: &'static str,
+    ) -> Result<Value, InterpError> {
+        let value = self.eval_one(body, args)?;
+        match value {
+            Value::Enum {
+                variant: 0, fields, ..
+            } => fields
+                .first()
+                .cloned()
+                .ok_or_else(|| internal(payload_defect)),
+            Value::Enum { variant: 1, .. } => Err(empty),
+            _ => Err(internal(applied_defect)),
         }
     }
 
@@ -2543,7 +2511,7 @@ impl<'m, 'h> Machine<'m, 'h> {
                 let sequence = self.value_at(resolution.cell, &resolution.path)?;
                 let len = match &sequence {
                     Value::Array(elements) => elements.len(),
-                    Value::VecValue(container) => container.elements.len(),
+                    Value::Vec(container) => container.elements.len(),
                     _ => return Err(internal("an index projection on a value that is not sized")),
                 };
                 let bound = i128::try_from(len).unwrap_or(i128::MAX);
@@ -2671,18 +2639,20 @@ impl<'m, 'h> Machine<'m, 'h> {
     /// data releases nothing.
     fn destroy(&mut self, value: Value) {
         match value {
-            Value::Struct { fields, .. } | Value::Tuple(fields) | Value::Array(fields) => {
+            // Aggregates of every shape destroy their children in
+            // reverse order, so the arms share one body.
+            Value::Struct { fields, .. }
+            | Value::Tuple(fields)
+            | Value::Array(fields)
+            | Value::Enum { fields, .. } => {
                 self.destroy_reverse(fields);
             }
-            Value::Enum { fields, .. } => {
-                self.destroy_reverse(fields);
-            }
-            Value::VecValue(container) => {
+            Value::Vec(container) => {
                 self.destroy_reverse(container.elements);
                 self.release_bytes(container.cap);
             }
-            Value::StringValue(text) => self.release_bytes(text.cap),
-            Value::BoxValue(boxed) => {
+            Value::String(text) => self.release_bytes(text.cap),
+            Value::Box(boxed) => {
                 self.destroy(*boxed.value);
                 self.release_bytes(boxed.cost);
             }
@@ -2755,7 +2725,7 @@ fn project<'v>(cursor: Cursor<'v>, proj: &Proj) -> Result<Cursor<'v>, InterpErro
             )),
         },
         (Cursor::One(value), Proj::Elem(index)) => match &mut *value {
-            Value::Array(elements) | Value::VecValue(VecVal { elements, .. }) => {
+            Value::Array(elements) | Value::Vec(VecVal { elements, .. }) => {
                 element_slot(elements, *index).map(Cursor::One)
             }
             _ => Err(internal(
@@ -2824,7 +2794,7 @@ fn project_read<'v>(cursor: ReadCursor<'v>, proj: &Proj) -> Result<ReadCursor<'v
             )),
         },
         (ReadCursor::One(value), Proj::Elem(index)) => match value {
-            Value::Array(elements) | Value::VecValue(VecVal { elements, .. }) => {
+            Value::Array(elements) | Value::Vec(VecVal { elements, .. }) => {
                 element_read(elements, *index).map(ReadCursor::One)
             }
             _ => Err(internal(
@@ -2884,6 +2854,7 @@ fn value_in_cells(cells: &Arena<Slot>, cell: CellId, path: &[Proj]) -> Result<Va
 }
 
 /// The execution modes of the integer intrinsics.
+#[derive(Clone, Copy)]
 enum ArithMode {
     /// Wrapping at the type width.
     Wrapping,
@@ -2891,6 +2862,23 @@ enum ArithMode {
     Saturating,
     /// Range checked with an overflow trap.
     Checked,
+}
+
+/// Maps one arithmetic intrinsic onto its execution mode and
+/// operation; every other intrinsic maps to `None`.
+fn arith_of(intrinsic: IntrinsicId) -> Option<(ArithMode, BinOpMir)> {
+    match intrinsic {
+        IntrinsicId::WrappingAdd => Some((ArithMode::Wrapping, BinOpMir::Add)),
+        IntrinsicId::WrappingSub => Some((ArithMode::Wrapping, BinOpMir::Sub)),
+        IntrinsicId::WrappingMul => Some((ArithMode::Wrapping, BinOpMir::Mul)),
+        IntrinsicId::SaturatingAdd => Some((ArithMode::Saturating, BinOpMir::Add)),
+        IntrinsicId::SaturatingSub => Some((ArithMode::Saturating, BinOpMir::Sub)),
+        IntrinsicId::SaturatingMul => Some((ArithMode::Saturating, BinOpMir::Mul)),
+        IntrinsicId::CheckedAdd => Some((ArithMode::Checked, BinOpMir::Add)),
+        IntrinsicId::CheckedSub => Some((ArithMode::Checked, BinOpMir::Sub)),
+        IntrinsicId::CheckedMul => Some((ArithMode::Checked, BinOpMir::Mul)),
+        _ => None,
+    }
 }
 
 /// Converts one representation trap reason into the machine error.
@@ -2938,12 +2926,14 @@ fn const_value(value: Const) -> Result<Value, InterpError> {
 /// Validates one integer literal against its type and returns the
 /// stored value.
 fn validate_int(value: i128, ty: IntTy) -> Result<i128, InterpError> {
+    // The unsigned branch widens the value only after the non
+    // negative guard, so the cast never drops a sign bit.
+    #[allow(clippy::cast_sign_loss)]
     if ty.is_signed() {
         if value < int_min(ty) || value > int_max(ty) {
             return Err(internal("an integer constant outside its type range"));
         }
     } else if value < 0 || (value as u128) > ty.max_value() {
-        // The value is non negative here, so the widening is exact.
         return Err(internal("an integer constant outside its type range"));
     }
     Ok(value)
@@ -2954,8 +2944,11 @@ fn int_min(ty: IntTy) -> i128 {
     let (negative, magnitude) = ty.min_value();
     if negative {
         // The magnitude of the i128 minimum wraps into the domain and
-        // the saturating negation restores it.
-        (magnitude as i128).saturating_neg()
+        // the saturating negation restores it, so the wrap around
+        // reinterpretation is the defined semantics here.
+        #[allow(clippy::cast_possible_wrap)]
+        let signed = magnitude as i128;
+        signed.saturating_neg()
     } else {
         0
     }
@@ -3269,9 +3262,9 @@ fn bool_binary(op: BinOpMir, lhs: bool, rhs: bool) -> Result<Value, InterpError>
     let result = match op {
         BinOpMir::And | BinOpMir::BitAnd => lhs && rhs,
         BinOpMir::Or | BinOpMir::BitOr => lhs || rhs,
-        BinOpMir::BitXor => lhs != rhs,
+        // Bit xor and inequality share one truth table on booleans.
+        BinOpMir::BitXor | BinOpMir::Ne => lhs != rhs,
         BinOpMir::Eq => lhs == rhs,
-        BinOpMir::Ne => lhs != rhs,
         _ => return Err(internal("an operation that does not apply to booleans")),
     };
     Ok(Value::Bool(result))
@@ -3284,8 +3277,8 @@ fn matches_order(op: BinOpMir, order: Option<Ordering>) -> bool {
         BinOpMir::Ne => order != Some(Ordering::Equal),
         BinOpMir::Lt => order == Some(Ordering::Less),
         BinOpMir::Gt => order == Some(Ordering::Greater),
-        BinOpMir::LtEq => matches!(order, Some(Ordering::Less) | Some(Ordering::Equal)),
-        _ => matches!(order, Some(Ordering::Greater) | Some(Ordering::Equal)),
+        BinOpMir::LtEq => matches!(order, Some(Ordering::Less | Ordering::Equal)),
+        _ => matches!(order, Some(Ordering::Greater | Ordering::Equal)),
     }
 }
 
@@ -3338,7 +3331,11 @@ fn convert_checked(bits: i128, target: IntTy) -> Option<i128> {
     if target.is_signed() {
         (bits >= int_min(target) && bits <= int_max(target)).then_some(bits)
     } else {
-        (bits >= 0 && (bits as u128) <= target.max_value()).then_some(bits)
+        // The non negative guard in front of the comparison proves
+        // the widening exact.
+        #[allow(clippy::cast_sign_loss)]
+        let wide = bits as u128;
+        (bits >= 0 && wide <= target.max_value()).then_some(bits)
     }
 }
 
@@ -3358,15 +3355,22 @@ fn convert_wrapping(bits: i128, target: IntTy) -> Result<i128, InterpError> {
         Ok(wrap_signed(bits, target))
     } else {
         // The stored bits already carry the two's complement value, so
-        // the low bits of the unsigned interpretation wrap in.
-        store_unsigned(wrap_unsigned(bits as u128, target))
+        // the low bits of the unsigned interpretation wrap in: the
+        // wrap around reinterpretation is the defined semantics of
+        // the cast instruction.
+        #[allow(clippy::cast_sign_loss)]
+        let wide = bits as u128;
+        store_unsigned(wrap_unsigned(wide, target))
     }
 }
 
 /// Returns the `f32` pattern of one float value; the low 32 bits of
 /// the stored pattern hold the value.
 fn f32_from_bits(bits: u64) -> f32 {
-    f32::from_bits((bits & u64::from(u32::MAX)) as u32)
+    // The mask keeps the low 32 bits, so the narrowing is exact.
+    #[allow(clippy::cast_possible_truncation)]
+    let low = (bits & u64::from(u32::MAX)) as u32;
+    f32::from_bits(low)
 }
 
 /// Grows one buffer capacity to hold at least the needed bytes.
@@ -3396,6 +3400,37 @@ fn grow_capacity(capacity: u64, needed: u64) -> u64 {
 ///
 /// The path call form passes the plan arguments; the method call
 /// form of a constructor passes one extra receiver operand in front,
+/// Executes `layout_new`: builds the plain record of its two sizes.
+fn builtin_layout(values: &[Value]) -> Result<Value, InterpError> {
+    let plan = constructor_args(values, 2)?;
+    let (Value::Int { .. }, Value::Int { .. }) = (&plan[0], &plan[1]) else {
+        return Err(internal("a layout without its two sizes"));
+    };
+    // The layout is a plain record with the sentinel
+    // definition identifier; no operation dispatches on it.
+    Ok(Value::Struct {
+        adt: PRELUDE_ADT,
+        fields: Box::from([plan[0].clone(), plan[1].clone()]),
+    })
+}
+
+/// Executes `vec_new_in`: builds the empty vector of one plan argument.
+fn builtin_vec_new(values: &[Value]) -> Result<Value, InterpError> {
+    let _plan = constructor_args(values, 1)?;
+    Ok(Value::Vec(VecVal {
+        elements: Box::from([]),
+        cap: 0,
+    }))
+}
+
+/// Executes the atomic `new`: boxes the atomic cell value of one plan
+/// argument.
+fn builtin_atomic_new(values: &[Value]) -> Result<Value, InterpError> {
+    let plan = constructor_args(values, 1)?;
+    let stored = atomic_bits(&plan[0])?;
+    Ok(Value::Atomic(stored))
+}
+
 /// which the machine ignores.
 fn constructor_args(args: &[Value], plan: usize) -> Result<&[Value], InterpError> {
     match args.len() {
@@ -3527,28 +3562,22 @@ fn render_value<'a>(
                 .map_err(|_| internal("a module string that is not valid UTF 8"))?;
             Ok(Rendered::Text(text))
         }
-        Value::StringValue(text) => {
+        Value::String(text) => {
             let bytes = core::str::from_utf8(&text.bytes)
                 .map_err(|_| internal("a modeled string that is not valid UTF 8"))?;
             Ok(Rendered::Text(bytes))
         }
-        Value::Ref(refer) => match read_in_cells(cells, refer.cell, &refer.path)? {
-            // The referent is borrowed from the cell store, so the
-            // text of a string behind a reference passes through
-            // without copying.
-            ReadCursor::One(leaf) => render_value(module, cells, leaf),
-            ReadCursor::Payload(fields) => {
-                render_line(&Value::Tuple(fields.iter().cloned().collect()))
+        // A reference, thin or fat, renders its referent: the
+        // referent is borrowed from the cell store, so the text of a
+        // string behind a reference passes through without copying.
+        Value::Ref(refer) | Value::FatRef { refer, .. } => {
+            match read_in_cells(cells, refer.cell, &refer.path)? {
+                ReadCursor::One(leaf) => render_value(module, cells, leaf),
+                ReadCursor::Payload(fields) => {
+                    render_line(&Value::Tuple(fields.iter().cloned().collect()))
+                }
             }
-        },
-        // A fat reference renders its referent, so a `&str` view of an
-        // owned string passes its text through.
-        Value::FatRef { refer, .. } => match read_in_cells(cells, refer.cell, &refer.path)? {
-            ReadCursor::One(leaf) => render_value(module, cells, leaf),
-            ReadCursor::Payload(fields) => {
-                render_line(&Value::Tuple(fields.iter().cloned().collect()))
-            }
-        },
+        }
         _ => render_line(value),
     }
 }
@@ -3577,7 +3606,9 @@ fn render_into(value: &Value, line: &mut Line) -> Result<(), InterpError> {
             write!(line, "{value}").map_err(|_| internal("a rendered character beyond the buffer"))
         }
         Value::Byte(value) => {
-            // The shim renders a byte in the signed domain.
+            // The shim renders a byte in the signed domain: the wrap
+            // around reinterpretation is the defined semantics.
+            #[allow(clippy::cast_possible_wrap)]
             let signed = *value as i8;
             write!(line, "{signed}").map_err(|_| internal("a rendering beyond the line buffer"))
         }
@@ -3625,7 +3656,7 @@ fn render_float(bits: u64, ty: FloatTy, line: &mut Line) -> Result<(), InterpErr
     // Step one: every significant digit in scientific form.
     let mut scientific = Line::new();
     let fraction_digits = precision - 1;
-    write!(scientific, "{value:.*e}", fraction_digits)
+    write!(scientific, "{value:.fraction_digits$e}")
         .map_err(|_| internal("a float rendering beyond the line buffer"))?;
     let text = scientific.as_str()?;
     let Some((mantissa, exponent)) = text.split_once('e') else {
@@ -3649,31 +3680,19 @@ fn render_float(bits: u64, ty: FloatTy, line: &mut Line) -> Result<(), InterpErr
     if digit_len == 0 {
         return Err(internal("a float rendering without digits"));
     }
-    // Step two: notation per the C rule.
+    // Step two: notation per the C rule. The precision is 9 or 17,
+    // so the narrowing into the comparison bound never truncates.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     if exponent < -4 || exponent >= precision as i32 {
-        if negative {
-            push_ascii(line, b"-")?;
-        }
-        push_ascii(line, &digits[..1])?;
-        let mut fraction_end = digit_len;
-        while fraction_end > 1 && digits[fraction_end - 1] == b'0' {
-            fraction_end -= 1;
-        }
-        if fraction_end > 1 {
-            push_ascii(line, b".")?;
-            push_ascii(line, &digits[1..fraction_end])?;
-        }
-        let sign = if exponent < 0 { '-' } else { '+' };
-        let magnitude = exponent.unsigned_abs();
-        write!(line, "e{sign}{magnitude:02}")
-            .map_err(|_| internal("a float exponent beyond the line buffer"))?;
-        return Ok(());
+        return render_scientific(line, negative, &digits[..digit_len], exponent);
     }
     if negative {
         push_ascii(line, b"-")?;
     }
     if exponent >= 0 {
-        // The branch proved the exponent inside [0, precision).
+        // The branch proved the exponent inside [0, precision), so
+        // the widening of the exponent is exact.
+        #[allow(clippy::cast_sign_loss)]
         let int_len = exponent as usize + 1;
         if int_len >= digit_len {
             push_ascii(line, &digits[..digit_len])?;
@@ -3702,6 +3721,34 @@ fn render_float(bits: u64, ty: FloatTy, line: &mut Line) -> Result<(), InterpErr
         fraction_end -= 1;
     }
     push_ascii(line, &digits[..fraction_end])
+}
+
+/// Writes one float in scientific notation: the leading digit, the
+/// fraction with its trailing zeros stripped, and a signed two digit
+/// exponent. The caller passes the significant digits without the
+/// sign and the exponent of the scientific form.
+fn render_scientific(
+    line: &mut Line,
+    negative: bool,
+    digits: &[u8],
+    exponent: i32,
+) -> Result<(), InterpError> {
+    if negative {
+        push_ascii(line, b"-")?;
+    }
+    push_ascii(line, &digits[..1])?;
+    let mut fraction_end = digits.len();
+    while fraction_end > 1 && digits[fraction_end - 1] == b'0' {
+        fraction_end -= 1;
+    }
+    if fraction_end > 1 {
+        push_ascii(line, b".")?;
+        push_ascii(line, &digits[1..fraction_end])?;
+    }
+    let sign = if exponent < 0 { '-' } else { '+' };
+    let magnitude = exponent.unsigned_abs();
+    write!(line, "e{sign}{magnitude:02}")
+        .map_err(|_| internal("a float exponent beyond the line buffer"))
 }
 
 #[cfg(test)]
@@ -3809,6 +3856,38 @@ mod tests {
         )
     }
 
+    /// Builds one assign statement of a place and an rvalue.
+    fn assign(place: PlaceId, value: Rvalue) -> StatementKind {
+        StatementKind::Assign { place, value }
+    }
+
+    /// Builds the rvalue of one struct aggregate over `ops`.
+    fn struct_aggregate(adt: DefIdRef, ops: List<Operand>) -> Rvalue {
+        Rvalue::Aggregate(Aggregate::Struct { adt, fields: ops }, ops)
+    }
+
+    /// Builds the `StorageLive` statements of the given locals.
+    fn storage_live(locals: &[LocalId]) -> Vec<StatementKind> {
+        locals
+            .iter()
+            .map(|local| StatementKind::StorageLive(*local))
+            .collect()
+    }
+
+    /// Appends the shared return tail block that stores zero into
+    /// `ret`.
+    fn return_block(b: &mut BodyBuilder, ret: PlaceId) -> BbId {
+        b.block(
+            &[assign(ret, Rvalue::Use(const_i32(0)))],
+            TerminatorKind::Return,
+        )
+    }
+
+    /// Appends one `println` call block and returns the block.
+    fn println_block(b: &mut BodyBuilder, args: &[Operand], out: PlaceId, next: BbId) -> BbId {
+        call_block(b, CalleeMir::Builtin(BuiltinFn::Println), args, out, next)
+    }
+
     /// A builder for one hand written body.
     struct BodyBuilder {
         /// The body under construction.
@@ -3866,13 +3945,45 @@ mod tests {
             self.place(PlaceKind::Local(local))
         }
 
+        /// Declares one local and its direct place in one step and
+        /// returns both.
+        fn local_and_place(&mut self) -> (LocalId, PlaceId) {
+            let local = self.local();
+            let place = self.local_place(local);
+            (local, place)
+        }
+
+        /// Appends the entry block: the system allocator call that
+        /// places the heap into `heap` and continues in `next`.
+        fn allocator_entry(
+            &mut self,
+            prologue: &[StatementKind],
+            heap: PlaceId,
+            next: BbId,
+        ) -> BbId {
+            let args = self.operands(&[]);
+            self.block(
+                prologue,
+                TerminatorKind::Call {
+                    callee: CalleeMir::Builtin(BuiltinFn::SystemAllocatorNew),
+                    args,
+                    destination: heap,
+                    next,
+                },
+            )
+        }
+
         /// Stores one operand list and returns its handle.
         fn operands(&mut self, list: &[Operand]) -> List<Operand> {
             let start = self.body.operands.next_index();
             for operand in list {
                 self.body.operands.try_push(*operand).expect("operand push");
             }
-            List::from_positions(start, list.len() as u32)
+            // The test lists stay far below the u32 bound, so the
+            // narrowing is exact.
+            #[allow(clippy::cast_possible_truncation)]
+            let count = list.len() as u32;
+            List::from_positions(start, count)
         }
 
         /// Appends one block and returns its identifier.
@@ -3887,7 +3998,11 @@ mod tests {
                     })
                     .expect("statement push");
             }
-            let list = List::from_positions(start, statements.len() as u32);
+            // The test statements stay far below the u32 bound, so
+            // the narrowing is exact.
+            #[allow(clippy::cast_possible_truncation)]
+            let count = statements.len() as u32;
+            let list = List::from_positions(start, count);
             self.body
                 .blocks
                 .try_push(BasicBlock {
@@ -3911,7 +4026,11 @@ mod tests {
                     .try_push(*block)
                     .expect("block target push");
             }
-            List::from_positions(start, blocks.len() as u32)
+            // The test lists stay far below the u32 bound, so the
+            // narrowing is exact.
+            #[allow(clippy::cast_possible_truncation)]
+            let count = blocks.len() as u32;
+            List::from_positions(start, count)
         }
 
         /// Replaces the terminator of one appended block, which closes
@@ -4279,49 +4398,29 @@ mod tests {
     /// element up through `get`; under a byte budget that the fifth
     /// growth exceeds, the same program answers the allocation
     /// failure and the unwrap traps with `unwrap-on-err`.
+    // The test builds one machine program as one unit: the builder
+    // sequence and the budget assertions explain each other, so a
+    // split would separate the program from its explanation.
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn vec_push_len_get_roundtrip() {
         let mut b = BodyBuilder::new(0);
-        let ret = b.local();
-        let heap = b.local();
-        let heap_ref = b.local();
-        let vec = b.local();
-        let vec_mut = b.local();
-        let vec_ref = b.local();
-        let push_out = b.local();
-        let unit_out = b.local();
-        let len_out = b.local();
-        let got = b.local();
-        let elem = b.local();
-        let tmp = b.local();
-        let p_ret = b.local_place(ret);
-        let p_heap = b.local_place(heap);
-        let p_heap_ref = b.local_place(heap_ref);
-        let p_vec = b.local_place(vec);
-        let p_vec_mut = b.local_place(vec_mut);
-        let p_vec_ref = b.local_place(vec_ref);
-        let p_push_out = b.local_place(push_out);
-        let p_unit_out = b.local_place(unit_out);
-        let p_len_out = b.local_place(len_out);
-        let p_got = b.local_place(got);
-        let p_elem = b.local_place(elem);
+        let (_ret, p_ret) = b.local_and_place();
+        let (heap, p_heap) = b.local_and_place();
+        let (heap_ref, p_heap_ref) = b.local_and_place();
+        let (vec, p_vec) = b.local_and_place();
+        let (vec_mut, p_vec_mut) = b.local_and_place();
+        let (vec_ref, p_vec_ref) = b.local_and_place();
+        let (push_out, p_push_out) = b.local_and_place();
+        let (unit_out, p_unit_out) = b.local_and_place();
+        let (len_out, p_len_out) = b.local_and_place();
+        let (got, p_got) = b.local_and_place();
+        let (elem, p_elem) = b.local_and_place();
         let p_elem_deref = b.place(PlaceKind::Deref(p_elem));
-        let p_tmp = b.local_place(tmp);
+        let (tmp, p_tmp) = b.local_and_place();
 
-        let tail = b.block(
-            &[StatementKind::Assign {
-                place: p_ret,
-                value: Rvalue::Use(const_i32(0)),
-            }],
-            TerminatorKind::Return,
-        );
-        let printed_elem = call_block(
-            &mut b,
-            CalleeMir::Builtin(BuiltinFn::Println),
-            &[Operand::Copy(p_elem_deref)],
-            p_tmp,
-            tail,
-        );
+        let tail = return_block(&mut b, p_ret);
+        let printed_elem = println_block(&mut b, &[Operand::Copy(p_elem_deref)], p_tmp, tail);
         let unwrapped_elem = call_block(
             &mut b,
             CalleeMir::Intrinsic(IntrinsicId::UnwrapOption),
@@ -4336,13 +4435,7 @@ mod tests {
             p_got,
             unwrapped_elem,
         );
-        let printed_len = call_block(
-            &mut b,
-            CalleeMir::Builtin(BuiltinFn::Println),
-            &[Operand::Move(p_len_out)],
-            p_tmp,
-            got_elem,
-        );
+        let printed_len = println_block(&mut b, &[Operand::Move(p_len_out)], p_tmp, got_elem);
         let mut next = call_block(
             &mut b,
             CalleeMir::Builtin(BuiltinFn::VecLen),
@@ -4369,27 +4462,27 @@ mod tests {
         let made_vec_args = b.operands(&[Operand::Copy(p_heap_ref)]);
         let made_vec = b.block(
             &[
-                StatementKind::Assign {
-                    place: p_heap_ref,
-                    value: Rvalue::Ref {
+                assign(
+                    p_heap_ref,
+                    Rvalue::Ref {
                         mutable: false,
                         place: p_heap,
                     },
-                },
-                StatementKind::Assign {
-                    place: p_vec_mut,
-                    value: Rvalue::Ref {
+                ),
+                assign(
+                    p_vec_mut,
+                    Rvalue::Ref {
                         mutable: true,
                         place: p_vec,
                     },
-                },
-                StatementKind::Assign {
-                    place: p_vec_ref,
-                    value: Rvalue::Ref {
+                ),
+                assign(
+                    p_vec_ref,
+                    Rvalue::Ref {
                         mutable: false,
                         place: p_vec,
                     },
-                },
+                ),
             ],
             TerminatorKind::Call {
                 callee: CalleeMir::Builtin(BuiltinFn::VecNewIn),
@@ -4398,22 +4491,10 @@ mod tests {
                 next,
             },
         );
-        let mut head = Vec::new();
-        for local in [
+        let prologue = storage_live(&[
             heap, heap_ref, vec, vec_mut, vec_ref, push_out, unit_out, len_out, got, elem, tmp,
-        ] {
-            head.push(StatementKind::StorageLive(local));
-        }
-        let entry_args = b.operands(&[]);
-        let entry = b.block(
-            &head,
-            TerminatorKind::Call {
-                callee: CalleeMir::Builtin(BuiltinFn::SystemAllocatorNew),
-                args: entry_args,
-                destination: p_heap,
-                next: made_vec,
-            },
-        );
+        ]);
+        let entry = b.allocator_entry(&prologue, p_heap, made_vec);
         let module = module_from(vec![(1, b.finish(entry))], Bytes::new());
 
         let mut host = Capture::default();
@@ -4436,6 +4517,10 @@ mod tests {
     /// The string round trip: construction from a static string, the
     /// length read, the `as_str` view, growth through `try_push_str`,
     /// and the printed text of the grown string.
+    // The test builds one machine program as one unit: the builder
+    // sequence and the printed-text assertions explain each other, so
+    // a split would separate the program from its explanation.
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn string_from_str_in_as_str_len() {
         let mut strings = Bytes::new();
@@ -4443,52 +4528,23 @@ mod tests {
         let suffix = strings.append(b" language").expect("suffix string");
 
         let mut b = BodyBuilder::new(0);
-        let ret = b.local();
-        let heap = b.local();
-        let heap_ref = b.local();
-        let made = b.local();
-        let text = b.local();
-        let text_ref = b.local();
-        let text_mut = b.local();
-        let push_out = b.local();
-        let unit_out = b.local();
-        let len_out = b.local();
-        let view = b.local();
-        let tmp = b.local();
-        let p_ret = b.local_place(ret);
-        let p_heap = b.local_place(heap);
-        let p_heap_ref = b.local_place(heap_ref);
-        let p_made = b.local_place(made);
-        let p_text = b.local_place(text);
-        let p_text_ref = b.local_place(text_ref);
-        let p_text_mut = b.local_place(text_mut);
-        let p_push_out = b.local_place(push_out);
-        let p_unit_out = b.local_place(unit_out);
-        let p_len_out = b.local_place(len_out);
-        let p_view = b.local_place(view);
-        let p_tmp = b.local_place(tmp);
+        let (_ret, p_ret) = b.local_and_place();
+        let (heap, p_heap) = b.local_and_place();
+        let (heap_ref, p_heap_ref) = b.local_and_place();
+        let (made, p_made) = b.local_and_place();
+        let (text, p_text) = b.local_and_place();
+        let (text_ref, p_text_ref) = b.local_and_place();
+        let (text_mut, p_text_mut) = b.local_and_place();
+        let (push_out, p_push_out) = b.local_and_place();
+        let (unit_out, p_unit_out) = b.local_and_place();
+        let (len_out, p_len_out) = b.local_and_place();
+        let (view, p_view) = b.local_and_place();
+        let (tmp, p_tmp) = b.local_and_place();
 
-        let tail = b.block(
-            &[StatementKind::Assign {
-                place: p_ret,
-                value: Rvalue::Use(const_i32(0)),
-            }],
-            TerminatorKind::Return,
-        );
-        let printed_grown = call_block(
-            &mut b,
-            CalleeMir::Builtin(BuiltinFn::Println),
-            &[Operand::Copy(p_text_ref)],
-            p_tmp,
-            tail,
-        );
-        let printed_len_two = call_block(
-            &mut b,
-            CalleeMir::Builtin(BuiltinFn::Println),
-            &[Operand::Move(p_len_out)],
-            p_tmp,
-            printed_grown,
-        );
+        let tail = return_block(&mut b, p_ret);
+        let printed_grown = println_block(&mut b, &[Operand::Copy(p_text_ref)], p_tmp, tail);
+        let printed_len_two =
+            println_block(&mut b, &[Operand::Move(p_len_out)], p_tmp, printed_grown);
         let len_two = call_block(
             &mut b,
             CalleeMir::Builtin(BuiltinFn::StringLen),
@@ -4508,13 +4564,13 @@ mod tests {
             Operand::Const(Const::Str(suffix)),
         ]);
         let grown = b.block(
-            &[StatementKind::Assign {
-                place: p_text_mut,
-                value: Rvalue::Ref {
+            &[assign(
+                p_text_mut,
+                Rvalue::Ref {
                     mutable: true,
                     place: p_text,
                 },
-            }],
+            )],
             TerminatorKind::Call {
                 callee: CalleeMir::Builtin(BuiltinFn::StringTryPushStr),
                 args: grown_args,
@@ -4522,13 +4578,7 @@ mod tests {
                 next: unwrapped_push,
             },
         );
-        let printed_view = call_block(
-            &mut b,
-            CalleeMir::Builtin(BuiltinFn::Println),
-            &[Operand::Move(p_view)],
-            p_tmp,
-            grown,
-        );
+        let printed_view = println_block(&mut b, &[Operand::Move(p_view)], p_tmp, grown);
         let viewed = call_block(
             &mut b,
             CalleeMir::Builtin(BuiltinFn::StringAsStr),
@@ -4536,22 +4586,16 @@ mod tests {
             p_view,
             printed_view,
         );
-        let printed_len_one = call_block(
-            &mut b,
-            CalleeMir::Builtin(BuiltinFn::Println),
-            &[Operand::Move(p_len_out)],
-            p_tmp,
-            viewed,
-        );
+        let printed_len_one = println_block(&mut b, &[Operand::Move(p_len_out)], p_tmp, viewed);
         let borrowed_args = b.operands(&[Operand::Copy(p_text_ref)]);
         let borrowed = b.block(
-            &[StatementKind::Assign {
-                place: p_text_ref,
-                value: Rvalue::Ref {
+            &[assign(
+                p_text_ref,
+                Rvalue::Ref {
                     mutable: false,
                     place: p_text,
                 },
-            }],
+            )],
             TerminatorKind::Call {
                 callee: CalleeMir::Builtin(BuiltinFn::StringLen),
                 args: borrowed_args,
@@ -4569,13 +4613,13 @@ mod tests {
         let from_str_args =
             b.operands(&[Operand::Const(Const::Str(name)), Operand::Copy(p_heap_ref)]);
         let from_str = b.block(
-            &[StatementKind::Assign {
-                place: p_heap_ref,
-                value: Rvalue::Ref {
+            &[assign(
+                p_heap_ref,
+                Rvalue::Ref {
                     mutable: false,
                     place: p_heap,
                 },
-            }],
+            )],
             TerminatorKind::Call {
                 callee: CalleeMir::Builtin(BuiltinFn::StringFromStrIn),
                 args: from_str_args,
@@ -4583,22 +4627,10 @@ mod tests {
                 next: unwrapped,
             },
         );
-        let mut head = Vec::new();
-        for local in [
+        let prologue = storage_live(&[
             heap, heap_ref, made, text, text_ref, text_mut, push_out, unit_out, len_out, view, tmp,
-        ] {
-            head.push(StatementKind::StorageLive(local));
-        }
-        let entry_args = b.operands(&[]);
-        let entry = b.block(
-            &head,
-            TerminatorKind::Call {
-                callee: CalleeMir::Builtin(BuiltinFn::SystemAllocatorNew),
-                args: entry_args,
-                destination: p_heap,
-                next: from_str,
-            },
-        );
+        ]);
+        let entry = b.allocator_entry(&prologue, p_heap, from_str);
         let module = module_from(vec![(1, b.finish(entry))], strings);
 
         let mut host = Capture::default();
@@ -4613,40 +4645,19 @@ mod tests {
     #[test]
     fn iterator_some_none_sequence() {
         let mut b = BodyBuilder::new(0);
-        let ret = b.local();
-        let values = b.local();
-        let values_ref = b.local();
-        let iter = b.local();
-        let iter_ref = b.local();
-        let opt = b.local();
-        let elem = b.local();
-        let first = b.local();
-        let second = b.local();
-        let p_ret = b.local_place(ret);
-        let p_values = b.local_place(values);
-        let p_values_ref = b.local_place(values_ref);
-        let p_iter = b.local_place(iter);
-        let p_iter_ref = b.local_place(iter_ref);
-        let p_opt = b.local_place(opt);
-        let p_elem = b.local_place(elem);
+        let (_ret, p_ret) = b.local_and_place();
+        let (values, p_values) = b.local_and_place();
+        let (values_ref, p_values_ref) = b.local_and_place();
+        let (iter, p_iter) = b.local_and_place();
+        let (iter_ref, p_iter_ref) = b.local_and_place();
+        let (opt, p_opt) = b.local_and_place();
+        let (elem, p_elem) = b.local_and_place();
         let p_elem_deref = b.place(PlaceKind::Deref(p_elem));
-        let p_first = b.local_place(first);
-        let p_second = b.local_place(second);
+        let (first, p_first) = b.local_and_place();
+        let (second, p_second) = b.local_and_place();
 
-        let tail = b.block(
-            &[StatementKind::Assign {
-                place: p_ret,
-                value: Rvalue::Use(const_i32(0)),
-            }],
-            TerminatorKind::Return,
-        );
-        let printed_none = call_block(
-            &mut b,
-            CalleeMir::Builtin(BuiltinFn::Println),
-            &[const_i32(999)],
-            p_second,
-            tail,
-        );
+        let tail = return_block(&mut b, p_ret);
+        let printed_none = println_block(&mut b, &[const_i32(999)], p_second, tail);
         let back = b.block(
             &[],
             TerminatorKind::Branch {
@@ -4655,13 +4666,7 @@ mod tests {
                 else_block: printed_none,
             },
         );
-        let printed_elem = call_block(
-            &mut b,
-            CalleeMir::Builtin(BuiltinFn::Println),
-            &[Operand::Copy(p_elem_deref)],
-            p_first,
-            back,
-        );
+        let printed_elem = println_block(&mut b, &[Operand::Copy(p_elem_deref)], p_first, back);
         let unwrapped_elem = call_block(
             &mut b,
             CalleeMir::Intrinsic(IntrinsicId::UnwrapOption),
@@ -4680,13 +4685,13 @@ mod tests {
         );
         let looped_args = b.operands(&[Operand::Copy(p_iter_ref)]);
         let looped = b.block(
-            &[StatementKind::Assign {
-                place: p_iter_ref,
-                value: Rvalue::Ref {
+            &[assign(
+                p_iter_ref,
+                Rvalue::Ref {
                     mutable: true,
                     place: p_iter,
                 },
-            }],
+            )],
             TerminatorKind::Call {
                 callee: CalleeMir::IteratorNext { yield_ref: true },
                 args: looped_args,
@@ -4695,24 +4700,22 @@ mod tests {
             },
         );
         let elements = b.operands(&[const_i32(10), const_i32(20), const_i32(30)]);
-        let mut head = Vec::new();
-        for local in [values, values_ref, iter, iter_ref, opt, elem, first, second] {
-            head.push(StatementKind::StorageLive(local));
-        }
-        head.push(StatementKind::Assign {
-            place: p_values,
-            value: Rvalue::Aggregate(Aggregate::Array { elements }, elements),
-        });
-        head.push(StatementKind::Assign {
-            place: p_values_ref,
-            value: Rvalue::Ref {
+        let mut prologue =
+            storage_live(&[values, values_ref, iter, iter_ref, opt, elem, first, second]);
+        prologue.push(assign(
+            p_values,
+            Rvalue::Aggregate(Aggregate::Array { elements }, elements),
+        ));
+        prologue.push(assign(
+            p_values_ref,
+            Rvalue::Ref {
                 mutable: false,
                 place: p_values,
             },
-        });
+        ));
         let entry_args = b.operands(&[Operand::Copy(p_values_ref)]);
         let entry = b.block(
-            &head,
+            &prologue,
             TerminatorKind::Call {
                 callee: CalleeMir::Builtin(BuiltinFn::SliceIterFromArray),
                 args: entry_args,
@@ -4746,37 +4749,17 @@ mod tests {
         let braces = strings.append(b"{}").expect("empty format");
 
         let mut b = BodyBuilder::new(0);
-        let ret = b.local();
-        let heap = b.local();
-        let heap_ref = b.local();
-        let made_one = b.local();
-        let text_one = b.local();
-        let made_two = b.local();
-        let text_two = b.local();
-        let tmp = b.local();
-        let p_ret = b.local_place(ret);
-        let p_heap = b.local_place(heap);
-        let p_heap_ref = b.local_place(heap_ref);
-        let p_made_one = b.local_place(made_one);
-        let p_text_one = b.local_place(text_one);
-        let p_made_two = b.local_place(made_two);
-        let p_text_two = b.local_place(text_two);
-        let p_tmp = b.local_place(tmp);
+        let (_ret, p_ret) = b.local_and_place();
+        let (heap, p_heap) = b.local_and_place();
+        let (heap_ref, p_heap_ref) = b.local_and_place();
+        let (made_one, p_made_one) = b.local_and_place();
+        let (text_one, p_text_one) = b.local_and_place();
+        let (made_two, p_made_two) = b.local_and_place();
+        let (text_two, p_text_two) = b.local_and_place();
+        let (tmp, p_tmp) = b.local_and_place();
 
-        let tail = b.block(
-            &[StatementKind::Assign {
-                place: p_ret,
-                value: Rvalue::Use(const_i32(0)),
-            }],
-            TerminatorKind::Return,
-        );
-        let printed_float = call_block(
-            &mut b,
-            CalleeMir::Builtin(BuiltinFn::Println),
-            &[Operand::Move(p_text_two)],
-            p_tmp,
-            tail,
-        );
+        let tail = return_block(&mut b, p_ret);
+        let printed_float = println_block(&mut b, &[Operand::Move(p_text_two)], p_tmp, tail);
         let unwrapped_float = call_block(
             &mut b,
             CalleeMir::Intrinsic(IntrinsicId::UnwrapResult),
@@ -4798,13 +4781,8 @@ mod tests {
             p_made_two,
             unwrapped_float,
         );
-        let printed_int = call_block(
-            &mut b,
-            CalleeMir::Builtin(BuiltinFn::Println),
-            &[Operand::Move(p_text_one)],
-            p_tmp,
-            formatted_float,
-        );
+        let printed_int =
+            println_block(&mut b, &[Operand::Move(p_text_one)], p_tmp, formatted_float);
         let unwrapped_int = call_block(
             &mut b,
             CalleeMir::Intrinsic(IntrinsicId::UnwrapResult),
@@ -4818,13 +4796,13 @@ mod tests {
             const_i32(42),
         ]);
         let made_int = b.block(
-            &[StatementKind::Assign {
-                place: p_heap_ref,
-                value: Rvalue::Ref {
+            &[assign(
+                p_heap_ref,
+                Rvalue::Ref {
                     mutable: false,
                     place: p_heap,
                 },
-            }],
+            )],
             TerminatorKind::Call {
                 callee: CalleeMir::Builtin(BuiltinFn::FormatIn),
                 args: made_int_args,
@@ -4832,20 +4810,8 @@ mod tests {
                 next: unwrapped_int,
             },
         );
-        let mut head = Vec::new();
-        for local in [heap, heap_ref, made_one, text_one, made_two, text_two, tmp] {
-            head.push(StatementKind::StorageLive(local));
-        }
-        let entry_args = b.operands(&[]);
-        let entry = b.block(
-            &head,
-            TerminatorKind::Call {
-                callee: CalleeMir::Builtin(BuiltinFn::SystemAllocatorNew),
-                args: entry_args,
-                destination: p_heap,
-                next: made_int,
-            },
-        );
+        let prologue = storage_live(&[heap, heap_ref, made_one, text_one, made_two, text_two, tmp]);
+        let entry = b.allocator_entry(&prologue, p_heap, made_int);
         let module = module_from(vec![(1, b.finish(entry))], strings);
 
         let mut host = Capture::default();
@@ -4861,10 +4827,10 @@ mod tests {
         let mut b = BodyBuilder::new(0);
         let ret = b.local();
         let opt = b.local();
-        let out = b.local();
+        let unwrapped = b.local();
         let p_ret = b.local_place(ret);
         let p_opt = b.local_place(opt);
-        let p_out = b.local_place(out);
+        let p_unwrapped = b.local_place(unwrapped);
         let tail = b.block(
             &[StatementKind::Assign {
                 place: p_ret,
@@ -4892,7 +4858,7 @@ mod tests {
             TerminatorKind::Call {
                 callee: CalleeMir::Intrinsic(IntrinsicId::UnwrapOption),
                 args: entry_args,
-                destination: p_out,
+                destination: p_unwrapped,
                 next: tail,
             },
         );
@@ -4905,10 +4871,10 @@ mod tests {
         let mut b = BodyBuilder::new(0);
         let ret = b.local();
         let result = b.local();
-        let out = b.local();
+        let unwrapped = b.local();
         let p_ret = b.local_place(ret);
         let p_result = b.local_place(result);
-        let p_out = b.local_place(out);
+        let p_unwrapped = b.local_place(unwrapped);
         let tail = b.block(
             &[StatementKind::Assign {
                 place: p_ret,
@@ -4936,7 +4902,7 @@ mod tests {
             TerminatorKind::Call {
                 callee: CalleeMir::Intrinsic(IntrinsicId::UnwrapResult),
                 args: entry_args,
-                destination: p_out,
+                destination: p_unwrapped,
                 next: tail,
             },
         );
@@ -4958,73 +4924,45 @@ mod tests {
 
         // fn answer(&self) -> i32 { *self.0 + 2 }
         let mut answer = BodyBuilder::new(1);
-        let ret = answer.local();
-        let recv = answer.local();
-        let field = answer.local();
-        let sum = answer.local();
-        let p_ret = answer.local_place(ret);
-        let p_recv = answer.local_place(recv);
+        let (_ret, p_ret) = answer.local_and_place();
+        let (_recv, p_recv) = answer.local_and_place();
+        let (field, p_field) = answer.local_and_place();
+        let (sum, p_sum) = answer.local_and_place();
         let p_data = answer.place(PlaceKind::Deref(p_recv));
         let p_data_field = answer.place(PlaceKind::Field {
             base: p_data,
             index: 0,
         });
-        let p_field = answer.local_place(field);
-        let p_sum = answer.local_place(sum);
         let body = answer.block(
             &[
                 StatementKind::StorageLive(field),
-                StatementKind::Assign {
-                    place: p_field,
-                    value: Rvalue::Use(Operand::Copy(p_data_field)),
-                },
+                assign(p_field, Rvalue::Use(Operand::Copy(p_data_field))),
                 StatementKind::StorageLive(sum),
-                StatementKind::Assign {
-                    place: p_sum,
-                    value: Rvalue::BinaryOp {
+                assign(
+                    p_sum,
+                    Rvalue::BinaryOp {
                         op: BinOpMir::Add,
                         checked: true,
                         lhs: Operand::Copy(p_field),
                         rhs: const_i32(2),
                     },
-                },
-                StatementKind::Assign {
-                    place: p_ret,
-                    value: Rvalue::Use(Operand::Move(p_sum)),
-                },
+                ),
+                assign(p_ret, Rvalue::Use(Operand::Move(p_sum))),
             ],
             TerminatorKind::Return,
         );
         let answer_body = answer.finish(body);
 
         let mut b = BodyBuilder::new(0);
-        let ret = b.local();
-        let subject = b.local();
-        let data = b.local();
-        let pair = b.local();
-        let got = b.local();
-        let tmp = b.local();
-        let p_ret = b.local_place(ret);
-        let p_subject = b.local_place(subject);
-        let p_data = b.local_place(data);
-        let p_pair = b.local_place(pair);
-        let p_got = b.local_place(got);
-        let p_tmp = b.local_place(tmp);
+        let (_ret, p_ret) = b.local_and_place();
+        let (subject, p_subject) = b.local_and_place();
+        let (data, p_data) = b.local_and_place();
+        let (pair, p_pair) = b.local_and_place();
+        let (got, p_got) = b.local_and_place();
+        let (tmp, p_tmp) = b.local_and_place();
 
-        let tail = b.block(
-            &[StatementKind::Assign {
-                place: p_ret,
-                value: Rvalue::Use(const_i32(0)),
-            }],
-            TerminatorKind::Return,
-        );
-        let printed = call_block(
-            &mut b,
-            CalleeMir::Builtin(BuiltinFn::Println),
-            &[Operand::Copy(p_got)],
-            p_tmp,
-            tail,
-        );
+        let tail = return_block(&mut b, p_ret);
+        let printed = println_block(&mut b, &[Operand::Copy(p_got)], p_tmp, tail);
         let subject_ops = b.operands(&[const_i32(5)]);
         let pair_ops = b.operands(&[
             Operand::Copy(p_data),
@@ -5033,40 +4971,22 @@ mod tests {
                 ty: IntTy::Usize,
             }),
         ]);
-        let mut head = Vec::new();
-        for local in [subject, data, pair, got, tmp] {
-            head.push(StatementKind::StorageLive(local));
-        }
-        head.push(StatementKind::Assign {
-            place: p_subject,
-            value: Rvalue::Aggregate(
-                Aggregate::Struct {
-                    adt: SUBJECT_DEF,
-                    fields: subject_ops,
-                },
-                subject_ops,
-            ),
-        });
-        head.push(StatementKind::Assign {
-            place: p_data,
-            value: Rvalue::Ref {
+        let mut prologue = storage_live(&[subject, data, pair, got, tmp]);
+        prologue.push(assign(
+            p_subject,
+            struct_aggregate(SUBJECT_DEF, subject_ops),
+        ));
+        prologue.push(assign(
+            p_data,
+            Rvalue::Ref {
                 mutable: false,
                 place: p_subject,
             },
-        });
-        head.push(StatementKind::Assign {
-            place: p_pair,
-            value: Rvalue::Aggregate(
-                Aggregate::Struct {
-                    adt: DYN_PAIR_ADT,
-                    fields: pair_ops,
-                },
-                pair_ops,
-            ),
-        });
+        ));
+        prologue.push(assign(p_pair, struct_aggregate(DYN_PAIR_ADT, pair_ops)));
         let entry_args = b.operands(&[Operand::Move(p_pair)]);
         let entry = b.block(
-            &head,
+            &prologue,
             TerminatorKind::Call {
                 callee: CalleeMir::Virtual {
                     trait_def: TRAIT_DEF,
@@ -5158,11 +5078,11 @@ mod tests {
             },
         );
         let subject_ops = b.operands(&[const_i32(5)]);
-        let mut head = Vec::new();
+        let mut prologue = Vec::new();
         for local in [subject, first, second] {
-            head.push(StatementKind::StorageLive(local));
+            prologue.push(StatementKind::StorageLive(local));
         }
-        head.push(StatementKind::Assign {
+        prologue.push(StatementKind::Assign {
             place: p_subject,
             value: Rvalue::Aggregate(
                 Aggregate::Struct {
@@ -5174,7 +5094,7 @@ mod tests {
         });
         let entry_args = b.operands(&[const_i32(1)]);
         let entry = b.block(
-            &head,
+            &prologue,
             TerminatorKind::Call {
                 callee: CalleeMir::Builtin(BuiltinFn::Println),
                 args: entry_args,

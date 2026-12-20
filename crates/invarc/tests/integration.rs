@@ -78,7 +78,6 @@
 //! with the complete report of every failing case, so one run shows
 //! all defects at once.
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use invarc::args::{Command, Options};

@@ -143,7 +143,7 @@ pub fn dump_ast(
         .iter()
         .find(|(_, record)| record.file == file)
         .map(|(_, record)| &record.ast)
-        .ok_or_else(|| missing_tree(&name))?;
+        .ok_or_else(|| missing_tree(name))?;
     writeln!(out, "ast: {name}").map_err(|_| write_failed())?;
     writeln!(out, "{ast:?}").map_err(|_| write_failed())?;
     Ok(())
@@ -414,7 +414,7 @@ pub fn run(
         Ok(outcome) => Ok(MachineOutcome::Completed(run_value(outcome))),
         Err(error) => match trap_reason(&error) {
             Some(reason) => Ok(MachineOutcome::Trapped(reason)),
-            None => Err(machine_failure(error)),
+            None => Err(machine_failure(&error)),
         },
     }
 }
@@ -558,7 +558,7 @@ impl TypedProgramView for TypedView<'_> {
     }
 
     fn entry_def(&self) -> Option<DefIdRef> {
-        self.typed.entry.map(|def| def.position())
+        self.typed.entry.map(DefId::position)
     }
 
     fn sig_param_count(&self, def: DefIdRef) -> Option<u32> {
@@ -589,19 +589,55 @@ impl TypedProgramView for TypedView<'_> {
         let method_name = self.interner.lookup("drop")?;
         let mut position = 0u32;
         while let Some(data) = self.program.defs.get(DefId::from_position(position)) {
-            if matches!(data.kind, DefKind::Trait { .. }) && data.name == trait_name {
-                if let Some((def, _)) = self.typed.impls.find_trait_method(
+            if matches!(data.kind, DefKind::Trait { .. })
+                && data.name == trait_name
+                && let Some((def, _)) = self.typed.impls.find_trait_method(
                     TraitId::User(DefId::from_position(position)),
                     ty,
                     &self.typed.arena,
                     method_name,
-                ) {
-                    return Some(def.position());
-                }
+                )
+            {
+                return Some(def.position());
             }
             position += 1;
         }
         None
+    }
+
+    fn trait_method_target(&self, method_def: DefIdRef, receiver: TyId) -> Option<DefIdRef> {
+        // The method row of the trait declaration names the trait and
+        // the method; the implementation table of the typed core then
+        // resolves the method of the implementation that serves the
+        // receiver.
+        let row = self
+            .typed
+            .methods
+            .iter()
+            .find(|(_, row)| row.def.position() == method_def && row.trait_decl.is_some())
+            .map(|(_, row)| row)?;
+        let trait_def = row.trait_decl?;
+        let name = row.item.name.sym;
+        let (def, _) = self.typed.impls.find_trait_method(
+            TraitId::User(trait_def),
+            receiver,
+            &self.typed.arena,
+            name,
+        )?;
+        Some(def.position())
+    }
+
+    fn trait_first_method(&self, trait_def: DefIdRef) -> Option<DefIdRef> {
+        // The method rows of one trait declaration are pushed in
+        // declaration order, so the first row of the trait names its
+        // first declared method.
+        let want = DefId::from_position(trait_def);
+        let (_, row) = self
+            .typed
+            .methods
+            .iter()
+            .find(|(_, row)| row.trait_decl == Some(want))?;
+        Some(row.def.position())
     }
 
     fn constant(&self, position: u32) -> Option<ConstValue> {
@@ -780,19 +816,9 @@ fn substitute_type(typed: &mut TypedProgram, ty: TyId, args: &[TyId]) -> Option<
                 })
                 .ok()
         }
-        Ty::Tuple(elements) => {
-            let rebuilt = substitute_list(typed, elements, args)?;
-            if rebuilt == elements {
-                return Some(ty);
-            }
-            typed.arena.intern(Ty::Tuple(rebuilt)).ok()
-        }
+        Ty::Tuple(elements) => substitute_composite(typed, ty, elements, args, Ty::Tuple),
         Ty::Adt { adt, args: list } => {
-            let rebuilt = substitute_list(typed, list, args)?;
-            if rebuilt == list {
-                return Some(ty);
-            }
-            typed.arena.intern(Ty::Adt { adt, args: rebuilt }).ok()
+            substitute_composite(typed, ty, list, args, |list| Ty::Adt { adt, args: list })
         }
         Ty::FnPtr { params, result } => {
             let rebuilt = substitute_list(typed, params, args)?;
@@ -812,38 +838,45 @@ fn substitute_type(typed: &mut TypedProgram, ty: TyId, args: &[TyId]) -> Option<
             id,
             region,
             args: list,
-        } => {
-            let rebuilt = substitute_list(typed, list, args)?;
-            if rebuilt == list {
-                return Some(ty);
-            }
-            typed
-                .arena
-                .intern(Ty::Builtin {
-                    id,
-                    region,
-                    args: rebuilt,
-                })
-                .ok()
-        }
+        } => substitute_composite(typed, ty, list, args, |list| Ty::Builtin {
+            id,
+            region,
+            args: list,
+        }),
         Ty::Dyn {
             trait_def,
             args: list,
-        } => {
-            let rebuilt = substitute_list(typed, list, args)?;
-            if rebuilt == list {
-                return Some(ty);
-            }
-            typed
-                .arena
-                .intern(Ty::Dyn {
-                    trait_def,
-                    args: rebuilt,
-                })
-                .ok()
-        }
+        } => substitute_composite(typed, ty, list, args, |list| Ty::Dyn {
+            trait_def,
+            args: list,
+        }),
         _ => Some(ty),
     }
+}
+
+/// Rebuilds one composite type whose argument list was substituted.
+///
+/// `rebuild` receives the substituted argument list and constructs the
+/// composite with its unchanged head fields. The original identifier
+/// is kept when no argument changed, so unchanged composites never
+/// re-intern.
+///
+/// # Errors
+///
+/// Returns `None` when the substitution walk fails or the arena
+/// rejects the rebuilt composite.
+fn substitute_composite(
+    typed: &mut TypedProgram,
+    ty: TyId,
+    list: List<TyId>,
+    args: &[TyId],
+    rebuild: impl Fn(List<TyId>) -> Ty,
+) -> Option<TyId> {
+    let substituted = substitute_list(typed, list, args)?;
+    if substituted == list {
+        return Some(ty);
+    }
+    typed.arena.intern(rebuild(substituted)).ok()
 }
 
 /// Applies a substitution to every element of one type argument list.
@@ -1042,8 +1075,7 @@ impl BackendView for BackendAdapter<'_> {
         self.program
             .defs
             .get(DefId::from_position(def))
-            .map(|data| Program::name(self.interner, data.name))
-            .unwrap_or("<unknown>")
+            .map_or("<unknown>", |data| Program::name(self.interner, data.name))
     }
 
     fn symbol(&self, symbol: Symbol) -> &str {
@@ -1143,7 +1175,7 @@ fn run_value(outcome: RunOutcome) -> i32 {
 /// [`MachineOutcome::Trapped`]. Machine limit exhaustion and every
 /// remaining failure become internal failures with a message that
 /// names the cause.
-fn machine_failure(error: InterpError) -> StageError {
+fn machine_failure(error: &InterpError) -> StageError {
     StageError::Internal(format!("the abstract machine failed: {error}"))
 }
 

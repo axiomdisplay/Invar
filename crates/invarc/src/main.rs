@@ -59,8 +59,8 @@ fn main() {
 
 /// Prints one usage failure and returns the usage exit status.
 fn report_usage(message: &str) -> i32 {
-    let mut stderr = std::io::stderr().lock();
     use std::io::Write as _;
+    let mut stderr = std::io::stderr().lock();
     let _ = writeln!(stderr, "{message}");
     let _ = write!(stderr, "{}", args::usage());
     invarc::EXIT_USAGE

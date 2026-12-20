@@ -228,9 +228,7 @@ impl DropElaborator {
     pub fn innermost_loop_scope(&self) -> Option<ScopeId> {
         let mut scope = Some(self.current);
         while let Some(id) = scope {
-            let Some(data) = self.scopes.get(id) else {
-                return None;
-            };
+            let data = self.scopes.get(id)?;
             if data.is_loop {
                 return Some(id);
             }
@@ -288,15 +286,12 @@ impl DropElaborator {
             place,
             borrow,
             state: OwnState::Initialized,
-            prev: self
-                .scopes
-                .get(self.current)
-                .and_then(|scope| scope.head),
+            prev: self.scopes.get(self.current).and_then(|scope| scope.head),
         };
-        if let Ok(id) = self.entries.try_push(entry) {
-            if let Some(scope) = self.scopes.get_mut(self.current) {
-                scope.head = Some(id);
-            }
+        if let Ok(id) = self.entries.try_push(entry)
+            && let Some(scope) = self.scopes.get_mut(self.current)
+        {
+            scope.head = Some(id);
         }
     }
 
@@ -307,13 +302,12 @@ impl DropElaborator {
         let mut found = false;
         let len = self.entries.len();
         for position in 0..len {
-            if let Some(entry) = self.entries.get_mut(Index::from_position(position)) {
-                if entry.place.local() == Some(local)
-                    && entry.state == OwnState::Initialized
-                {
-                    entry.state = OwnState::Moved;
-                    found = true;
-                }
+            if let Some(entry) = self.entries.get_mut(Index::from_position(position))
+                && entry.place.local() == Some(local)
+                && entry.state == OwnState::Initialized
+            {
+                entry.state = OwnState::Moved;
+                found = true;
             }
         }
         found
@@ -325,10 +319,10 @@ impl DropElaborator {
     pub fn mark_destroyed(&mut self, place: EntryPlace) {
         let len = self.entries.len();
         for position in 0..len {
-            if let Some(entry) = self.entries.get_mut(Index::from_position(position)) {
-                if entry.place == place {
-                    entry.state = OwnState::Destroyed;
-                }
+            if let Some(entry) = self.entries.get_mut(Index::from_position(position))
+                && entry.place == place
+            {
+                entry.state = OwnState::Destroyed;
             }
         }
     }
@@ -338,12 +332,11 @@ impl DropElaborator {
     pub fn reinitialize(&mut self, local: LocalId) {
         let len = self.entries.len();
         for position in 0..len {
-            if let Some(entry) = self.entries.get_mut(Index::from_position(position)) {
-                if entry.place.local() == Some(local)
-                    && entry.state != OwnState::Initialized
-                {
-                    entry.state = OwnState::Initialized;
-                }
+            if let Some(entry) = self.entries.get_mut(Index::from_position(position))
+                && entry.place.local() == Some(local)
+                && entry.state != OwnState::Initialized
+            {
+                entry.state = OwnState::Initialized;
             }
         }
     }
@@ -405,10 +398,7 @@ impl DropElaborator {
     /// containing local.
     fn sequence_for_current(&mut self) -> List<DropAction> {
         let first = self.actions.next_index();
-        let mut link = self
-            .scopes
-            .get(self.current)
-            .and_then(|scope| scope.head);
+        let mut link = self.scopes.get(self.current).and_then(|scope| scope.head);
         while let Some(id) = link {
             let Some(entry) = self.entries.get_mut(id) else {
                 break;

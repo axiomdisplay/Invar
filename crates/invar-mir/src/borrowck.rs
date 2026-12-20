@@ -490,9 +490,7 @@ where
             visit(else_block);
         }
         TerminatorKind::SwitchVariant {
-            targets,
-            fallback,
-            ..
+            targets, fallback, ..
         } => {
             for (_, target) in body.bb_targets.iter_list(targets) {
                 visit(*target);
@@ -502,9 +500,7 @@ where
             }
         }
         TerminatorKind::SwitchInt {
-            targets,
-            fallback,
-            ..
+            targets, fallback, ..
         } => {
             for (_, pair) in body.int_targets.iter_list(targets) {
                 visit(pair.1);
@@ -571,9 +567,7 @@ impl BorrowTable {
 
     /// Clears every entry and every permanent flag.
     fn reset(&mut self, place_count: u32) {
-        for entry in &mut self.entries {
-            *entry = None;
-        }
+        self.entries.fill(None);
         for position in 0..place_count {
             let index = Index::from_position(position);
             if let Some(flag) = self.permanent_shared.get_mut(index) {
@@ -592,16 +586,14 @@ impl BorrowTable {
     /// every loan, `Some(true)` only exclusive loans, and `Some(false)`
     /// only shared loans.
     fn loan_active(&self, body: &MirBody, place: PlaceId, exclusive: Option<bool>) -> bool {
-        for entry in &self.entries {
-            if let Some(entry) = entry {
-                let selected = match exclusive {
-                    None => true,
-                    Some(true) => entry.exclusive,
-                    Some(false) => entry.shared > 0,
-                };
-                if selected && places_overlap(body, entry.place, place) {
-                    return true;
-                }
+        for entry in self.entries.iter().flatten() {
+            let selected = match exclusive {
+                None => true,
+                Some(true) => entry.exclusive,
+                Some(false) => entry.shared > 0,
+            };
+            if selected && places_overlap(body, entry.place, place) {
+                return true;
             }
         }
         if self.permanent_count == 0 {
@@ -627,16 +619,14 @@ impl BorrowTable {
     /// The loan joins the entry the place keys; a loan that finds no
     /// free entry becomes a permanent flag of the place.
     fn add(&mut self, place: PlaceId, holder: PlaceId, exclusive: bool) {
-        for entry in &mut self.entries {
-            if let Some(entry) = entry {
-                if entry.place == place {
-                    if exclusive {
-                        entry.exclusive = true;
-                    } else {
-                        entry.shared = entry.shared.saturating_add(1);
-                    }
-                    return;
+        for entry in self.entries.iter_mut().flatten() {
+            if entry.place == place {
+                if exclusive {
+                    entry.exclusive = true;
+                } else {
+                    entry.shared = entry.shared.saturating_add(1);
                 }
+                return;
             }
         }
         for slot in &mut self.entries {
@@ -658,16 +648,16 @@ impl BorrowTable {
     /// loan of every matched entry; permanent flags end never.
     fn end(&mut self, place: PlaceId) {
         for slot in &mut self.entries {
-            if let Some(entry) = slot {
-                if entry.place == place || entry.holder == Some(place) {
-                    if entry.exclusive {
-                        entry.exclusive = false;
-                    } else if entry.shared > 0 {
-                        entry.shared -= 1;
-                    }
-                    if entry.shared == 0 && !entry.exclusive {
-                        *slot = None;
-                    }
+            if let Some(entry) = slot
+                && (entry.place == place || entry.holder == Some(place))
+            {
+                if entry.exclusive {
+                    entry.exclusive = false;
+                } else if entry.shared > 0 {
+                    entry.shared -= 1;
+                }
+                if entry.shared == 0 && !entry.exclusive {
+                    *slot = None;
                 }
             }
         }
@@ -827,7 +817,7 @@ impl Checker<'_> {
         let seed = summaries.as_ref().zip(parts.as_ref());
         for position in 0..block_count {
             if let Some((rows, parts)) = seed {
-                self.seed_loop_rows(body, &mut state, position, rows, parts);
+                Self::seed_loop_rows(body, &mut state, position, rows, parts);
             }
             let Some(block) = body.block(Index::from_position(position)) else {
                 continue;
@@ -841,14 +831,13 @@ impl Checker<'_> {
     /// loop region may move or borrow is treated as moved or
     /// borrowed, for the rest of the body.
     fn seed_loop_rows(
-        &mut self,
         body: &MirBody,
         state: &mut BodyState,
         position: u32,
         rows: &BlockSummaries,
         parts: &LoopParts,
     ) {
-        if !parts.first.is_some_and(|first| position >= first) {
+        if parts.first.is_none_or(|first| position < first) {
             return;
         }
         for row_position in 0..rows.rows.len() {
@@ -947,18 +936,12 @@ impl Checker<'_> {
         span: Span,
     ) {
         match value {
-            Rvalue::Use(operand) => {
+            Rvalue::Use(operand) | Rvalue::UnaryOp { operand, .. } | Rvalue::Cast { operand } => {
                 self.check_operand(body, state, operand, span);
             }
             Rvalue::BinaryOp { lhs, rhs, .. } => {
                 self.check_operand(body, state, lhs, span);
                 self.check_operand(body, state, rhs, span);
-            }
-            Rvalue::UnaryOp { operand, .. } => {
-                self.check_operand(body, state, operand, span);
-            }
-            Rvalue::Cast { operand } => {
-                self.check_operand(body, state, operand, span);
             }
             Rvalue::Ref { mutable, place } => {
                 self.check_borrow(body, state, mutable, place, holder, span);
@@ -1029,7 +1012,14 @@ impl Checker<'_> {
     /// local is copy typed never reject.
     fn check_read(&mut self, body: &MirBody, state: &BodyState, place: PlaceId, span: Span) {
         if state.moved_in_chain(body, place) && !self.place_copy(body, place) {
-            self.reject(body, place, span, CODE_USE_AFTER_MOVE, "use of moved value ", "");
+            self.reject(
+                body,
+                place,
+                span,
+                CODE_USE_AFTER_MOVE,
+                "use of moved value ",
+                "",
+            );
         }
         if state.borrows.loan_active(body, place, Some(true)) {
             self.reject(
@@ -1085,7 +1075,14 @@ impl Checker<'_> {
     /// nothing.
     fn check_drop(&mut self, body: &MirBody, state: &mut BodyState, place: PlaceId, span: Span) {
         if state.moved_in_chain(body, place) {
-            self.reject(body, place, span, CODE_USE_AFTER_MOVE, "drop of moved value ", "");
+            self.reject(
+                body,
+                place,
+                span,
+                CODE_USE_AFTER_MOVE,
+                "drop of moved value ",
+                "",
+            );
         }
         if state.borrows.loan_active(body, place, Some(false)) {
             self.reject(
@@ -1190,7 +1187,9 @@ impl Checker<'_> {
             return;
         }
         let name = local_name(self.interner, body, place);
-        let _ = self.diags.error(code, span, format_args!("{before}{name}{after}"));
+        let _ = self
+            .diags
+            .error(code, span, format_args!("{before}{name}{after}"));
     }
 
     /// Records that the block under summary moves a place.
@@ -1266,7 +1265,7 @@ mod tests {
         Rvalue, Statement, StatementKind, Terminator, TerminatorKind, TyId,
     };
 
-    use super::{check_module, CopyOracle};
+    use super::{CopyOracle, check_module};
 
     /// The fixed set of type positions that participate in copy
     /// semantics; every other type position does not.
@@ -1407,8 +1406,20 @@ mod tests {
         let reader = builder.local("reader", 1);
         builder.block(
             &[
-                assign(first, Rvalue::Ref { mutable: false, place: value }),
-                assign(second, Rvalue::Ref { mutable: false, place: value }),
+                assign(
+                    first,
+                    Rvalue::Ref {
+                        mutable: false,
+                        place: value,
+                    },
+                ),
+                assign(
+                    second,
+                    Rvalue::Ref {
+                        mutable: false,
+                        place: value,
+                    },
+                ),
                 assign(reader, Rvalue::Use(Operand::Copy(value))),
             ],
             TerminatorKind::Return,
@@ -1430,7 +1441,13 @@ mod tests {
         builder.block(
             &[
                 assign(taken, Rvalue::Use(Operand::Move(value))),
-                assign(reader, Rvalue::Ref { mutable: false, place: value }),
+                assign(
+                    reader,
+                    Rvalue::Ref {
+                        mutable: false,
+                        place: value,
+                    },
+                ),
             ],
             TerminatorKind::Return,
         );
@@ -1452,7 +1469,13 @@ mod tests {
         builder.block(
             &[
                 assign(taken, Rvalue::Use(Operand::Move(count))),
-                assign(reader, Rvalue::Ref { mutable: false, place: count }),
+                assign(
+                    reader,
+                    Rvalue::Ref {
+                        mutable: false,
+                        place: count,
+                    },
+                ),
             ],
             TerminatorKind::Return,
         );
@@ -1472,8 +1495,20 @@ mod tests {
         let second = builder.local("second", 1);
         builder.block(
             &[
-                assign(first, Rvalue::Ref { mutable: true, place: value }),
-                assign(second, Rvalue::Ref { mutable: false, place: value }),
+                assign(
+                    first,
+                    Rvalue::Ref {
+                        mutable: true,
+                        place: value,
+                    },
+                ),
+                assign(
+                    second,
+                    Rvalue::Ref {
+                        mutable: false,
+                        place: value,
+                    },
+                ),
             ],
             TerminatorKind::Return,
         );
@@ -1493,8 +1528,20 @@ mod tests {
         let second = builder.local("second", 1);
         builder.block(
             &[
-                assign(first, Rvalue::Ref { mutable: false, place: value }),
-                assign(second, Rvalue::Ref { mutable: true, place: value }),
+                assign(
+                    first,
+                    Rvalue::Ref {
+                        mutable: false,
+                        place: value,
+                    },
+                ),
+                assign(
+                    second,
+                    Rvalue::Ref {
+                        mutable: true,
+                        place: value,
+                    },
+                ),
             ],
             TerminatorKind::Return,
         );
@@ -1513,8 +1560,20 @@ mod tests {
         let second = builder.local("second", 1);
         builder.block(
             &[
-                assign(first, Rvalue::Ref { mutable: true, place: value }),
-                assign(second, Rvalue::Ref { mutable: true, place: value }),
+                assign(
+                    first,
+                    Rvalue::Ref {
+                        mutable: true,
+                        place: value,
+                    },
+                ),
+                assign(
+                    second,
+                    Rvalue::Ref {
+                        mutable: true,
+                        place: value,
+                    },
+                ),
             ],
             TerminatorKind::Return,
         );
@@ -1533,7 +1592,13 @@ mod tests {
         let taken = builder.local("taken", 1);
         builder.block(
             &[
-                assign(observer, Rvalue::Ref { mutable: false, place: value }),
+                assign(
+                    observer,
+                    Rvalue::Ref {
+                        mutable: false,
+                        place: value,
+                    },
+                ),
                 assign(taken, Rvalue::Use(Operand::Move(value))),
             ],
             TerminatorKind::Return,
@@ -1554,9 +1619,21 @@ mod tests {
         let second = builder.local("second", 1);
         builder.block(
             &[
-                assign(first, Rvalue::Ref { mutable: true, place: value }),
+                assign(
+                    first,
+                    Rvalue::Ref {
+                        mutable: true,
+                        place: value,
+                    },
+                ),
                 StatementKind::EndBorrow(first),
-                assign(second, Rvalue::Ref { mutable: true, place: value }),
+                assign(
+                    second,
+                    Rvalue::Ref {
+                        mutable: true,
+                        place: value,
+                    },
+                ),
             ],
             TerminatorKind::Return,
         );
@@ -1580,7 +1657,13 @@ mod tests {
         // borrows exclusively after the loop.
         let head = builder.block(
             &[
-                assign(first, Rvalue::Ref { mutable: false, place: value }),
+                assign(
+                    first,
+                    Rvalue::Ref {
+                        mutable: false,
+                        place: value,
+                    },
+                ),
                 StatementKind::EndBorrow(first),
             ],
             TerminatorKind::Branch {
@@ -1598,7 +1681,13 @@ mod tests {
             },
         );
         builder.block(
-            &[assign(second, Rvalue::Ref { mutable: true, place: value })],
+            &[assign(
+                second,
+                Rvalue::Ref {
+                    mutable: true,
+                    place: value,
+                },
+            )],
             TerminatorKind::Return,
         );
         let module = module_of(builder.body);

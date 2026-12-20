@@ -457,13 +457,8 @@ fn compile(
     // the whole session mutably.
     let file_count = session.files.len();
     for position in 0..file_count {
-        let file = match session.file_at(position) {
-            Some(file) => file,
-            None => {
-                return Outcome::Internal(format!(
-                    "the loaded file at position {position} vanished"
-                ));
-            }
+        let Some(file) = session.file_at(position) else {
+            return Outcome::Internal(format!("the loaded file at position {position} vanished"));
         };
         if options.print_tokens {
             let mut sink = TextSink { out: program_out };
@@ -482,13 +477,8 @@ fn compile(
         }
     }
     for position in 0..file_count {
-        let file = match session.file_at(position) {
-            Some(file) => file,
-            None => {
-                return Outcome::Internal(format!(
-                    "the loaded file at position {position} vanished"
-                ));
-            }
+        let Some(file) = session.file_at(position) else {
+            return Outcome::Internal(format!("the loaded file at position {position} vanished"));
         };
         if let Err(error) = bridge::resolve(session, file) {
             return stage_failed(session, error, diag_out);
@@ -538,18 +528,18 @@ fn compile(
         return stage_failed(session, error, diag_out);
     }
 
-    if let Err(message) = render_diagnostics(session, diag_out) {
-        return Outcome::Internal(message);
-    }
-    if session.diagnostics.has_errors() {
-        return Outcome::Diagnostics;
-    }
-
     if options.print_mir {
         let mut sink = TextSink { out: program_out };
         if let Err(error) = bridge::dump_mir(session, &mut sink) {
             return stage_failed(session, error, diag_out);
         }
+    }
+
+    if let Err(message) = render_diagnostics(session, diag_out) {
+        return Outcome::Internal(message);
+    }
+    if session.diagnostics.has_errors() {
+        return Outcome::Diagnostics;
     }
 
     match command {

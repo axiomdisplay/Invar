@@ -160,7 +160,10 @@ fn main() -> i32 {\n\
     ];
     let outcome = run_semantic_session(&sources);
     let rendered = outcome.1;
-    assert!(outcome.0, "the smoke program must type-check clean:\n{rendered}");
+    assert!(
+        outcome.0,
+        "the smoke program must type-check clean:\n{rendered}"
+    );
 }
 
 /// Temporary negative smoke probe of the method call rules; deleted
@@ -201,7 +204,10 @@ fn main() -> i32 {\n\
     let rendered = outcome.1;
     assert!(!outcome.0, "the negative program must fail:\n{rendered}");
     for code in ["IVE414", "IVE415", "IVE416"] {
-        assert!(rendered.contains(code), "{code} must be reported:\n{rendered}");
+        assert!(
+            rendered.contains(code),
+            "{code} must be reported:\n{rendered}"
+        );
     }
 }
 
@@ -277,7 +283,10 @@ fn main() -> i32 {\n\
     ];
     let outcome = run_semantic_session(&sources);
     let rendered = outcome.1;
-    assert!(outcome.0, "the control flow program must type-check clean:\n{rendered}");
+    assert!(
+        outcome.0,
+        "the control flow program must type-check clean:\n{rendered}"
+    );
 }
 
 /// Temporary negative control flow probe of the match and loop rules;
@@ -286,11 +295,14 @@ fn main() -> i32 {\n\
 fn scratch_control_flow_errors() {
     let option_src = "module core.option;\npub enum Option<T> { Some(T), None }\n";
     let result_src = "module core.result;\npub enum Result<T, E> { Ok(T), Err(E) }\n";
+    // Rule 426 fires through a named binding of a plain enumeration:
+    // the String payload construction of Message quiets its scrutinee
+    // to the error type, so the probe consumes a Status binding.
     let smoke_src = "\
 module control_bad;\n\
 use core::option::Option;\n\
 use std::string::String;\n\
-use std::alloc::SystemAllocator;\n\
+use core::alloc::SystemAllocator;\n\
 enum Status { Idle, Running, Finished }\n\
 enum Message { Text(String<'_, SystemAllocator>), Empty }\n\
 fn missing() -> i32 {\n\
@@ -301,11 +313,11 @@ fn missing() -> i32 {\n\
     0\n\
 }\n\
 fn consumed() -> i32 {\n\
-    let heap = SystemAllocator::new();\n\
-    let message = Message::Text(String::from_str_in(\"payload\", &heap).unwrap());\n\
-    match message {\n\
-        Message::Text(text) => 0,\n\
-        Message::Empty => 1,\n\
+    let status = Status::Running;\n\
+    match status {\n\
+        Status::Idle => 0,\n\
+        Status::Running => 1,\n\
+        Status::Finished => 2,\n\
     };\n\
     0\n\
 }\n\
@@ -347,8 +359,13 @@ fn main() -> i32 {\n\
     let outcome = run_semantic_session(&sources);
     let rendered = outcome.1;
     assert!(!outcome.0, "the negative program must fail:\n{rendered}");
-    for code in ["IVE424", "IVE426", "IVE430", "IVE431", "IVE441", "IVE443", "IVE444"] {
-        assert!(rendered.contains(code), "{code} must be reported:\n{rendered}");
+    for code in [
+        "IVE424", "IVE426", "IVE430", "IVE431", "IVE441", "IVE443", "IVE444",
+    ] {
+        assert!(
+            rendered.contains(code),
+            "{code} must be reported:\n{rendered}"
+        );
     }
 }
 
@@ -372,22 +389,16 @@ fn run_semantic_session(sources: &[(&str, &str)]) -> (bool, String) {
     let mut entry_module = None;
     for (name, source) in sources {
         let file = map.register(name, source).expect("register");
-        let ast = match parse_file(file, source, &mut interner, &mut diags) {
-            Ok(ast) => ast,
-            Err(_) => {
-                let mut out = String::new();
-                diags.render(&map, &mut out).expect("render");
-                return (false, out);
-            }
+        let Ok(ast) = parse_file(file, source, &mut interner, &mut diags) else {
+            let mut out = String::new();
+            diags.render(&map, &mut out).expect("render");
+            return (false, out);
         };
-        let module = match resolve_file(&interner, &mut program, &registry, file, &ast, &mut diags)
-        {
-            Ok(module) => module,
-            Err(_) => {
-                let mut out = String::new();
-                diags.render(&map, &mut out).expect("render");
-                return (false, out);
-            }
+        let Ok(module) = resolve_file(&interner, &mut program, &registry, file, &ast, &mut diags)
+        else {
+            let mut out = String::new();
+            diags.render(&map, &mut out).expect("render");
+            return (false, out);
         };
         if entry_module.is_none() {
             entry_module = Some(module);
@@ -408,16 +419,50 @@ fn run_semantic_session(sources: &[(&str, &str)]) -> (bool, String) {
     diags.render(&map, &mut out).expect("render");
     (checked && out.is_empty(), out)
 }
-/// Temporary probe.
-
+/// Verifies that an eligible `derive(Copy)` declaration checks clean.
 #[test]
-fn probe_loop_let() {
-    let option_src = "module core.option;\npub enum Option<T> { Some(T), None }\n";
-    let a = "module p1;\nfn f() -> i32 { let r = loop { break 7; }; r }\nfn main() -> i32 { 0 }\n";
-    let b = "module p2;\nfn f() -> i32 { let mut c: i32 = 0; let r = loop { c = c + 1; if c == 3 { break c * 7; } }; r }\nfn main() -> i32 { 0 }\n";
-    for (name, src) in [("p1", a), ("p2", b)] {
-        let sources = [("library/core/option.iv", option_src), ("probe.iv", src)];
-        let outcome = run_semantic_session(&sources);
-        eprintln!("== {name}: ok={} ==\n{}", outcome.0, outcome.1);
-    }
+fn accepts_eligible_derive_copy() {
+    let source = "\
+module app;\n\
+#[derive(Copy)]\n\
+struct Point {\n\
+    x: i32,\n\
+    y: i32,\n\
+}\n\
+fn main() -> i32 {\n\
+    let a = Point { x: 1, y: 2 };\n\
+    let b = a;\n\
+    a.x + b.y\n\
+}\n";
+    let sources = [("derive_ok.iv", source)];
+    let outcome = run_semantic_session(&sources);
+    assert!(outcome.0, "the eligible derive must check:\n{}", outcome.1);
+}
+
+/// Verifies rule 423: a `derive(Copy)` declaration on a struct with a
+/// non `Copy` field is rejected and the message names the field type.
+#[test]
+fn rejects_ineligible_derive_copy() {
+    let source = "\
+module app;\n\
+struct Inner {\n\
+    value: i32,\n\
+}\n\
+#[derive(Copy)]\n\
+struct Outer {\n\
+    inner: Inner,\n\
+}\n\
+fn main() -> i32 { 0 }\n";
+    let sources = [("derive_bad.iv", source)];
+    let outcome = run_semantic_session(&sources);
+    assert!(
+        !outcome.0,
+        "the ineligible derive must be rejected:\n{}",
+        outcome.1
+    );
+    assert!(
+        outcome.1.contains("IVE423"),
+        "rule 423 must be reported:\n{}",
+        outcome.1
+    );
 }

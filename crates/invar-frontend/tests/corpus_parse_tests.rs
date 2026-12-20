@@ -96,10 +96,10 @@ fn collect_sources(directory: &Path, out: &mut Vec<PathBuf>) {
 fn parse_corpus_file(root: &Path, path: &Path) -> String {
     let source = fs::read_to_string(path)
         .unwrap_or_else(|error| panic!("reading {} failed: {error}", path.display()));
-    let name = path
-        .strip_prefix(root)
-        .map(|relative| relative.display().to_string())
-        .unwrap_or_else(|_| path.display().to_string());
+    let name = path.strip_prefix(root).map_or_else(
+        |_| path.display().to_string(),
+        |relative| relative.display().to_string(),
+    );
     let mut interner = Interner::new();
     let mut sources = SourceMap::new();
     let mut diags = Diagnostics::new();
@@ -159,15 +159,12 @@ fn parse_source(name: &str, source: &str) -> (AstOutput, Interner, String) {
     let file = sources
         .register(name, source)
         .expect("test registration succeeds");
-    let tree = match parse_file(file, source, &mut interner, &mut diags) {
-        Ok(tree) => tree,
-        Err(_) => {
-            let mut rendered = String::new();
-            diags
-                .render(&sources, &mut rendered)
-                .expect("rendering succeeds");
-            panic!("the source must parse cleanly:\n{rendered}");
-        }
+    let Ok(tree) = parse_file(file, source, &mut interner, &mut diags) else {
+        let mut rendered = String::new();
+        diags
+            .render(&sources, &mut rendered)
+            .expect("rendering succeeds");
+        panic!("the source must parse cleanly:\n{rendered}");
     };
     let mut rendered = String::new();
     diags
@@ -296,7 +293,7 @@ fn malformed_round_two_forms_report_and_recover() {
         let outcome = parse_file(file, source, &mut interner, &mut diags);
         assert!(outcome.is_err(), "the malformed input must yield no tree");
         assert!(
-            diags.len() > 0,
+            !diags.is_empty(),
             "the malformed input must record a diagnostic"
         );
     }
