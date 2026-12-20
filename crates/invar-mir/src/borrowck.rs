@@ -31,8 +31,10 @@
 //! later block. A join therefore merges pessimistically: a place counts
 //! as moved or borrowed when any incoming path moved or borrowed it.
 //! Loop regions are conservative as well: before every block from the
-//! first loop block on, the effects of every loop block are reseeded
-//! into the state, so they stay in force for the rest of the body.
+//! first loop block on, the effects of every other loop block are
+//! reseeded into the state, so they stay in force for the rest of the
+//! body; the row of the block about to run stays out, because its own
+//! effects happen inside it.
 //!
 //! A loan region is the region between the reference creating
 //! assignment and the `EndBorrow` statement that ends it. The state
@@ -63,9 +65,13 @@
 //! projects from it; a use of a place reports 501 when the place or any
 //! place it projects from is marked. An assignment into a moved
 //! place is rejected with 501 and then writes the fresh value, which
-//! clears the marks of the destination; a drop consumes like a move.
+//! clears the marks of the destination; a drop consumes like a move,
+//! but the destroyed place stays assignable, because the lowering
+//! destroys the previous content of an owned place before a
+//! replacement lands (specification section 6.8). A storage that
+//! becomes live receives fresh values, so its earlier marks end.
 //! Places whose local the copy oracle classifies as copy never enter
-//! the moved marks.
+//! the marks.
 //!
 //! The conflict matrix follows the rules of the language tour: creating
 //! a shared borrow over an active exclusive loan, reading or dropping a
@@ -78,8 +84,8 @@
 //! block is part of a loop when it lies in the position range of a
 //! back edge, from the target of the edge to the source of the edge.
 //! Before every block from the first loop block on, every place that
-//! any loop block moves or borrows at any point is seeded into the
-//! state, so a place that is moved or borrowed inside a loop is
+//! any other loop block moves or borrows at any point is seeded into
+//! the state, so a place that is moved or borrowed inside a loop is
 //! treated as moved or borrowed for the rest of the body.
 //!
 //! # Memory Management
@@ -115,12 +121,14 @@
 //!
 //! * The analysis is deliberately conservative: merges at joins take
 //!   the effects of every earlier block, and loop regions seed the
-//!   effects of every loop block into the state for the rest of the
-//!   body, so safe programs that move or borrow repeatedly inside or
-//!   after a loop can be rejected.
+//!   effects of every other loop block into the state for the rest of
+//!   the body, so safe programs that move or borrow repeatedly inside
+//!   or after a loop can be rejected.
 //! * An assignment into a moved place is rejected with 501 and then
 //!   reinitializes the destination, so the rejection is recorded once
-//!   per assignment.
+//!   per assignment. A place destroyed by a drop statement stays
+//!   assignable, because the replacement of an owned place destroys
+//!   its previous content first.
 //! * Permanent borrow flags never end, because the borrow table is
 //!   full when they appear.
 //! * An `EndBorrow` statement releases entries by exact place match; an
@@ -206,6 +214,9 @@ struct BorrowTable {
 struct BodyState {
     /// Per place moved flag, indexed by place position.
     moved: Arena<bool>,
+    /// Per place destroyed flag: a `Drop` statement consumed the
+    /// value, and only a fresh assignment may write the place again.
+    dropped: Arena<bool>,
     /// Active borrow tracking, keyed by the borrowed place.
     borrows: BorrowTable,
 }
@@ -686,6 +697,7 @@ impl BodyState {
     fn new(place_count: u32) -> Option<BodyState> {
         Some(BodyState {
             moved: filled_flags(place_count)?,
+            dropped: filled_flags(place_count)?,
             borrows: BorrowTable::new(place_count)?,
         })
     }
@@ -697,16 +709,36 @@ impl BodyState {
             if let Some(flag) = self.moved.get_mut(index) {
                 *flag = false;
             }
+            if let Some(flag) = self.dropped.get_mut(index) {
+                *flag = false;
+            }
         }
         self.borrows.reset(place_count);
     }
 
     /// Marks a place and every place that projects from it as moved.
     fn mark_moved(&mut self, body: &MirBody, place: PlaceId) {
-        set_flag_at(&mut self.moved, place, true);
+        self.set_flag_tree(body, place, true);
+    }
+
+    /// Writes one flag of a place and of every place that projects
+    /// from it into the moved flags.
+    fn set_flag_tree(&mut self, body: &MirBody, place: PlaceId, value: bool) {
+        set_flag_at(&mut self.moved, place, value);
         for (index, _) in body.places.iter() {
             if index != place && projects_from(body, place, index) {
-                set_flag_at(&mut self.moved, index, true);
+                set_flag_at(&mut self.moved, index, value);
+            }
+        }
+    }
+
+    /// Marks a place and every place that projects from it as
+    /// destroyed by one `Drop` statement.
+    fn mark_dropped(&mut self, body: &MirBody, place: PlaceId) {
+        set_flag_at(&mut self.dropped, place, true);
+        for (index, _) in body.places.iter() {
+            if index != place && projects_from(body, place, index) {
+                set_flag_at(&mut self.dropped, index, true);
             }
         }
     }
@@ -732,14 +764,48 @@ impl BodyState {
         }
     }
 
-    /// Clears the moved marks of a place and of every place that
+    /// Returns whether the place or any place it projects from is
+    /// consumed: moved away or destroyed by a `Drop` statement.
+    fn consumed_in_chain(&self, body: &MirBody, place: PlaceId) -> bool {
+        let mut current = place;
+        loop {
+            if flag_at(&self.moved, current) || flag_at(&self.dropped, current) {
+                return true;
+            }
+            let Some(data) = body.places.get(current) else {
+                return false;
+            };
+            current = match data.kind {
+                PlaceKind::Local(_) => return false,
+                PlaceKind::Deref(base)
+                | PlaceKind::Field { base, .. }
+                | PlaceKind::Index { base, .. }
+                | PlaceKind::Downcast { base, .. } => base,
+            };
+        }
+    }
+
+    /// Clears every ownership mark of the places rooted at one local:
+    /// the storage becomes live, so the places receive fresh values.
+    fn clear_local_marks(&mut self, body: &MirBody, local: LocalId) {
+        for position in 0..self.moved.len() {
+            let index = Index::from_position(position);
+            if root_local(body, index) == Some(local) {
+                set_flag_at(&mut self.moved, index, false);
+                set_flag_at(&mut self.dropped, index, false);
+            }
+        }
+    }
+
+    /// Clears the ownership marks of a place and of every place that
     /// projects from it; an assignment writes a fresh value into the
     /// place.
     fn reinitialize(&mut self, body: &MirBody, place: PlaceId) {
-        set_flag_at(&mut self.moved, place, false);
+        self.set_flag_tree(body, place, false);
+        set_flag_at(&mut self.dropped, place, false);
         for (index, _) in body.places.iter() {
             if index != place && projects_from(body, place, index) {
-                set_flag_at(&mut self.moved, index, false);
+                set_flag_at(&mut self.dropped, index, false);
             }
         }
     }
@@ -829,7 +895,10 @@ impl Checker<'_> {
     /// Carries the loop conservatism into the state before one block:
     /// from the first loop block on, every place that any block of a
     /// loop region may move or borrow is treated as moved or
-    /// borrowed, for the rest of the body.
+    /// borrowed, for the rest of the body. The row of the block about
+    /// to run stays out: its own moves and borrows happen inside it,
+    /// so seeding them in front of the block would reject the block
+    /// against itself.
     fn seed_loop_rows(
         body: &MirBody,
         state: &mut BodyState,
@@ -841,6 +910,9 @@ impl Checker<'_> {
             return;
         }
         for row_position in 0..rows.rows.len() {
+            if row_position == position {
+                continue;
+            }
             let in_loop = parts
                 .parts
                 .get(Index::from_position(row_position))
@@ -875,10 +947,14 @@ impl Checker<'_> {
     fn simulate_block(&mut self, body: &MirBody, block: &BasicBlock, state: &mut BodyState) {
         for (_, statement) in body.insts.iter_list(block.statements) {
             match statement.kind {
-                // The storage markers do not change the ownership
-                // state: the walk keeps every mark until a statement
-                // ends it, which is conservative.
-                StatementKind::StorageLive(_) | StatementKind::StorageDead(_) => {}
+                // A live storage marks fresh values: the places of the
+                // local receive new contents, so earlier ownership
+                // marks of theirs end. A dead storage keeps every
+                // mark, which stays conservative.
+                StatementKind::StorageLive(local) => {
+                    state.clear_local_marks(body, local);
+                }
+                StatementKind::StorageDead(_) => {}
                 StatementKind::Assign { place, value } => {
                     self.check_rvalue(body, state, value, place, statement.span);
                     self.check_write(body, state, place, statement.span);
@@ -983,7 +1059,7 @@ impl Checker<'_> {
                     self.check_read(body, state, place, span);
                     return;
                 }
-                if state.moved_in_chain(body, place) {
+                if state.consumed_in_chain(body, place) {
                     self.reject(
                         body,
                         place,
@@ -1009,11 +1085,11 @@ impl Checker<'_> {
         }
     }
 
-    /// Checks the read of one place: the use of a moved place and the
-    /// shared access against an active exclusive loan. Places whose
+    /// Checks the read of one place: the use of a consumed place and
+    /// the shared access against an active exclusive loan. Places whose
     /// local is copy typed never reject.
     fn check_read(&mut self, body: &MirBody, state: &BodyState, place: PlaceId, span: Span) {
-        if state.moved_in_chain(body, place) && !self.place_copy(body, place) {
+        if state.consumed_in_chain(body, place) && !self.place_copy(body, place) {
             self.reject(
                 body,
                 place,
@@ -1071,12 +1147,14 @@ impl Checker<'_> {
         }
     }
 
-    /// Checks the destruction of one place: the use of a moved place,
-    /// the loans the destruction conflicts with, and the consumption
-    /// of the value. A place whose local is copy typed consumes
-    /// nothing.
+    /// Checks the destruction of one place: the use of a consumed
+    /// place, the loans the destruction conflicts with, and the
+    /// consumption of the value. A place whose local is copy typed
+    /// consumes nothing. A destroyed place stays assignable: the
+    /// lowering destroys the previous content of an owned place
+    /// before a replacement lands (specification section 6.8).
     fn check_drop(&mut self, body: &MirBody, state: &mut BodyState, place: PlaceId, span: Span) {
-        if state.moved_in_chain(body, place) {
+        if state.consumed_in_chain(body, place) {
             self.reject(
                 body,
                 place,
@@ -1107,7 +1185,7 @@ impl Checker<'_> {
             );
         }
         if !self.place_copy(body, place) {
-            state.mark_moved(body, place);
+            state.mark_dropped(body, place);
             self.record_moved(place);
         }
     }
@@ -1126,7 +1204,7 @@ impl Checker<'_> {
         holder: PlaceId,
         span: Span,
     ) {
-        if state.moved_in_chain(body, place) {
+        if state.consumed_in_chain(body, place) {
             self.reject(
                 body,
                 place,

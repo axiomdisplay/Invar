@@ -13,7 +13,9 @@
 //!   the states of specification section 24.1.
 //! * Produce ordered destruction sequences for scope exits, for returns,
 //!   and for `break` and `continue` style jumps.
-//! * Skip moved from places, which must not be destroyed again.
+//! * Skip moved from places, which must not be destroyed again, while
+//!   borrow temporaries still end their loan region when their
+//!   reference moved away.
 //!
 //! # Architecture
 //!
@@ -69,6 +71,7 @@
 //! Implemented.
 
 use invar_arena::{Arena, Index, List};
+use invar_diagnostics::Span;
 
 use crate::mir::LocalId;
 
@@ -149,6 +152,9 @@ pub struct ScopeEntry {
     pub borrow: bool,
     /// The ownership state of the place.
     pub state: OwnState,
+    /// The source position of the declaration, which the exit
+    /// sequence reports for its implicit actions.
+    pub span: Span,
     /// The previously declared entry of the same scope.
     prev: Option<Index<ScopeEntry>>,
 }
@@ -173,16 +179,22 @@ pub enum DropAction {
     EndBorrow {
         /// The local holding the reference.
         local: LocalId,
+        /// The source position of the borrow declaration.
+        span: Span,
     },
     /// Destructor of a place.
     Drop {
         /// The place to destroy.
         place: EntryPlace,
+        /// The source position of the declaration.
+        span: Span,
     },
     /// Storage release of a local.
     StorageDead {
         /// The local to release.
         local: LocalId,
+        /// The source position of the declaration.
+        span: Span,
     },
 }
 
@@ -263,29 +275,39 @@ impl DropElaborator {
     }
 
     /// Declares an owned local in the current scope.
-    pub fn declare_local(&mut self, local: LocalId) {
-        self.declare(EntryPlace::Local { local }, false);
+    ///
+    /// `span` names the source position of the declaration, which the
+    /// exit sequence reports for the implicit destruction.
+    pub fn declare_local(&mut self, local: LocalId, span: Span) {
+        self.declare(EntryPlace::Local { local }, false, span);
     }
 
     /// Declares a borrow temporary in the current scope. Borrow
     /// temporaries receive an `EndBorrow` action at scope exit instead
     /// of destruction.
-    pub fn declare_borrow_local(&mut self, local: LocalId) {
-        self.declare(EntryPlace::Local { local }, true);
+    ///
+    /// `span` names the source position of the declaration, which the
+    /// exit sequence reports for the implicit region end.
+    pub fn declare_borrow_local(&mut self, local: LocalId, span: Span) {
+        self.declare(EntryPlace::Local { local }, true, span);
     }
 
     /// Declares an ignored destructuring field in the current scope.
-    pub fn declare_field(&mut self, place: EntryPlace) {
-        self.declare(place, false);
+    ///
+    /// `span` names the source position of the declaration, which the
+    /// exit sequence reports for the implicit destruction.
+    pub fn declare_field(&mut self, place: EntryPlace, span: Span) {
+        self.declare(place, false, span);
     }
 
     /// Shared declaration path: the new entry becomes the head of the
     /// current scope chain.
-    fn declare(&mut self, place: EntryPlace, borrow: bool) {
+    fn declare(&mut self, place: EntryPlace, borrow: bool, span: Span) {
         let entry = ScopeEntry {
             place,
             borrow,
             state: OwnState::Initialized,
+            span,
             prev: self.scopes.get(self.current).and_then(|scope| scope.head),
         };
         if let Ok(id) = self.entries.try_push(entry)
@@ -408,10 +430,12 @@ impl DropElaborator {
 
     /// Builds the ordered action list for the current scope: the entry
     /// chain is already in reverse declaration order. Borrow entries
-    /// produce `EndBorrow`, initialized value entries produce `Drop`
-    /// followed by `StorageDead` for whole locals, and field entries
-    /// produce `Drop` only because their storage is part of the
-    /// containing local.
+    /// produce `EndBorrow`, also when their reference moved away: the
+    /// moved reference is dead at the scope exit, so the loan region
+    /// ends there. Initialized value entries produce `Drop` followed
+    /// by `StorageDead` for whole locals, and field entries produce
+    /// `Drop` only because their storage is part of the containing
+    /// local.
     fn sequence_for_current(&mut self) -> List<DropAction> {
         let first = self.actions.next_index();
         let mut link = self.scopes.get(self.current).and_then(|scope| scope.head);
@@ -423,20 +447,34 @@ impl DropElaborator {
             // borrow before the sequence appends its actions.
             let snapshot = *entry;
             link = snapshot.prev;
-            if snapshot.state != OwnState::Initialized {
-                continue;
-            }
-            entry.state = OwnState::Destroyed;
             if snapshot.borrow {
+                // A borrow temporary ends its loan region also when its
+                // reference moved away; only an explicitly destroyed
+                // entry, whose value escapes the scope, stays open.
+                if snapshot.state == OwnState::Destroyed {
+                    continue;
+                }
+                entry.state = OwnState::Destroyed;
                 if let EntryPlace::Local { local } = snapshot.place {
-                    self.push_action(DropAction::EndBorrow { local });
+                    self.push_action(DropAction::EndBorrow {
+                        local,
+                        span: snapshot.span,
+                    });
                 }
             } else {
+                if snapshot.state != OwnState::Initialized {
+                    continue;
+                }
+                entry.state = OwnState::Destroyed;
                 self.push_action(DropAction::Drop {
                     place: snapshot.place,
+                    span: snapshot.span,
                 });
                 if let EntryPlace::Local { local } = snapshot.place {
-                    self.push_action(DropAction::StorageDead { local });
+                    self.push_action(DropAction::StorageDead {
+                        local,
+                        span: snapshot.span,
+                    });
                 }
             }
         }

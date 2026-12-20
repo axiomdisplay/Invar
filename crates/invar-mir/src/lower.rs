@@ -1555,7 +1555,7 @@ impl Walker<'_, '_> {
     fn fresh_temp_local(&mut self, ty: TyId, span: Span) -> Result<LocalId, Reported> {
         let local = self.fresh_local(ty, span)?;
         self.emit(StatementKind::StorageLive(local), span)?;
-        self.drops.declare_local(local);
+        self.drops.declare_local(local, span);
         Ok(local)
     }
 
@@ -1573,9 +1573,9 @@ impl Walker<'_, '_> {
         let place = self.local_place(local)?;
         self.emit(StatementKind::Assign { place, value }, span)?;
         if borrow {
-            self.drops.declare_borrow_local(local);
+            self.drops.declare_borrow_local(local, span);
         } else {
-            self.drops.declare_local(local);
+            self.drops.declare_local(local, span);
         }
         Ok(place)
     }
@@ -1640,37 +1640,41 @@ impl Walker<'_, '_> {
     }
 
     /// Emits the translated actions of one drop sequence.
+    ///
+    /// Each action reports the source position of the declaration it
+    /// releases, so an implicit destruction names a real position
+    /// instead of the driver marker.
     fn emit_actions(&mut self, list: List<DropAction>) -> Result<(), Reported> {
         let mut failed = false;
         for action in self.drops.iter_actions(list) {
-            let kind = match action {
-                DropAction::EndBorrow { local } => {
+            let (kind, span) = match action {
+                DropAction::EndBorrow { local, span } => {
                     let Some(place) = local_place(&mut self.body, local) else {
                         failed = true;
                         break;
                     };
-                    StatementKind::EndBorrow(place)
+                    (StatementKind::EndBorrow(place), span)
                 }
-                DropAction::StorageDead { local } => {
+                DropAction::StorageDead { local, span } => {
                     // Parameters and the return slot keep their
                     // storage; it belongs to the call frame.
                     if local > self.params {
-                        StatementKind::StorageDead(local)
+                        (StatementKind::StorageDead(local), span)
                     } else {
                         continue;
                     }
                 }
-                DropAction::Drop { place } => {
+                DropAction::Drop { place, span } => {
                     let Some(dropped) =
                         drop_place_of(&mut *self.driver.view, &mut self.body, place)
                     else {
                         failed = true;
                         break;
                     };
-                    StatementKind::Drop(dropped)
+                    (StatementKind::Drop(dropped), span)
                 }
             };
-            if push_stmt(&mut self.body, self.current, kind, marker_span()).is_err() {
+            if push_stmt(&mut self.body, self.current, kind, span).is_err() {
                 failed = true;
                 break;
             }
@@ -1712,7 +1716,7 @@ impl Walker<'_, '_> {
         // holds the top level bindings, so the bindings drop first.
         self.drops.push_scope(false);
         for local in 1..=self.params {
-            self.drops.declare_local(local);
+            self.drops.declare_local(local, span);
         }
         let value = self.lower_block_value(entry)?;
         // The return slot must carry a value on every fall through
@@ -1792,7 +1796,7 @@ impl Walker<'_, '_> {
                     let target = local + 1;
                     let operand = self.lower_expr(value)?;
                     self.emit(StatementKind::StorageLive(target), span)?;
-                    self.drops.declare_local(target);
+                    self.drops.declare_local(target, span);
                     let place = self.local_place(target)?;
                     self.emit(
                         StatementKind::Assign {
@@ -2503,11 +2507,14 @@ impl Walker<'_, '_> {
         let target = self.lower_place(place)?;
         let target_ty = self.place_ty(target)?;
         // The previous content of an owned place is destroyed before
-        // the replacement lands (specification section 6.8).
+        // the replacement lands (specification section 6.8); the
+        // replacement then reinitializes the place, so the scope exit
+        // destroys the fresh content again.
+        let mut replaced = None;
         if !self.driver.view.is_copy(target_ty) {
-            let root = place_root_of(&self.body, target);
-            if let Some(local) = root {
+            if let Some(local) = place_root_of(&self.body, target) {
                 self.drops.mark_destroyed(EntryPlace::Local { local });
+                replaced = Some(local);
             }
             self.emit(StatementKind::Drop(target), span)?;
         }
@@ -2541,6 +2548,9 @@ impl Walker<'_, '_> {
             },
             span,
         )?;
+        if let Some(local) = replaced {
+            self.drops.reinitialize(local);
+        }
         Ok(())
     }
 
@@ -2576,7 +2586,7 @@ impl Walker<'_, '_> {
                         },
                         span,
                     )?;
-                    self.drops.declare_local(target);
+                    self.drops.declare_local(target, span);
                 }
                 match subpattern {
                     Some(sub) => self.bind_pattern(sub, place),
@@ -3457,7 +3467,7 @@ impl Walker<'_, '_> {
                 span,
             )?;
             let _ = ty;
-            self.drops.declare_local(target);
+            self.drops.declare_local(target, span);
         }
         self.finish_arm_body(body, ctx)
     }
