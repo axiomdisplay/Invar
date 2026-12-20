@@ -9074,17 +9074,19 @@ impl Checker<'_, '_> {
     ///
     /// # How It Works
     ///
-    /// `unwrap` and `expect` consume their receiver and answer the
-    /// payload type of the carrying variant, which is the first
-    /// variant of both prelude enumerations, substituted by the type
-    /// arguments of the receiver. `expect` takes at most one message
-    /// argument of a string form, whose stored range the trap of the
-    /// lowering stage reads.
+    /// `unwrap` and `expect` answer the payload type of the carrying
+    /// variant, which is the first variant of both prelude
+    /// enumerations, substituted by the type arguments of the
+    /// receiver: a `Copy` payload reads the receiver in place, and
+    /// every other payload consumes it. `expect` takes at most one
+    /// message argument of a string form, whose stored range the trap
+    /// of the lowering stage reads.
     ///
     /// # Errors
     ///
     /// Records rule 402 for an arity or message mismatch and rule 415
-    /// when a named non `Copy` binding is consumed without a move.
+    /// when a consuming form names a non `Copy` binding without a
+    /// move.
     ///
     /// # Panics
     ///
@@ -9128,12 +9130,19 @@ impl Checker<'_, '_> {
             // the message, so a non string argument names no message.
             self.report(402, span, format_args!("the message must be a string"));
         }
-        if self.reject_consumed_receiver(receiver_id, span) {
-            return Some(self.poison_expr(span));
-        }
         let Some(payload) = self.adt_payload_ty(receiver_ty) else {
             return Some(self.poison_expr(span));
         };
+        // An unwrap with a `Copy` payload reads its receiver: the
+        // dispatch reads the discriminant and the payload copies out,
+        // so the carrying value stays owned by its binding. Every
+        // other payload moves the receiver, so a named non `Copy`
+        // binding must spell the move.
+        if !types::is_copy(payload, &self.arena, &self.copy_table)
+            && self.reject_consumed_receiver(receiver_id, span)
+        {
+            return Some(self.poison_expr(span));
+        }
         Some(self.push_intrinsic(op, receiver_id, &arg_ids[..extra], payload, span))
     }
 

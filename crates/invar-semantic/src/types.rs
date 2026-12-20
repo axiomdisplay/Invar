@@ -1487,7 +1487,7 @@ pub fn is_copy(ty: TyId, arena: &TyArena, table: &CopyTable) -> bool {
         | Ty::Fn { .. }
         | Ty::FnPtr { .. } => true,
         Ty::Slice(element) | Ty::Array { element, .. } => is_copy(*element, arena, table),
-        Ty::Ref { mutable, inner, .. } => !*mutable && is_copy(*inner, arena, table),
+        Ty::Ref { mutable, .. } => !*mutable,
         Ty::Tuple(elements) => arena
             .iter_list(*elements)
             .all(|(_, element)| is_copy(*element, arena, table)),

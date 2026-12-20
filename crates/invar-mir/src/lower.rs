@@ -3080,8 +3080,33 @@ impl Walker<'_, '_> {
         };
         let receiver_expr_ty = self.expr_ty(receiver_expr)?;
         let receiver_ty = self.sub(receiver_expr_ty)?;
-        let receiver = self.lower_expr(receiver_expr)?;
-        let receiver_place = self.temp_with(Rvalue::Use(receiver), receiver_ty, span, false)?;
+        // Stage the receiver. A named local whose payload field is
+        // `Copy` is read in place: the dispatch reads the discriminant
+        // and the payload copies out, so the binding keeps its value
+        // for later uses and its own destruction. Every other
+        // receiver is staged in a temporary, which moves it.
+        let in_place = match self.expr(receiver_expr)?.kind {
+            TypedExprKind::Local(local) => {
+                let place = self.local_place(local + 1)?;
+                let downcast = self.push_place(
+                    PlaceKind::Downcast {
+                        base: place,
+                        variant: 0,
+                    },
+                    receiver_ty,
+                )?;
+                let payload_field_ty = self.variant_or_field_ty(downcast, 0, 0)?;
+                self.driver.view.is_copy(payload_field_ty).then_some(place)
+            }
+            _ => None,
+        };
+        let receiver_place = match in_place {
+            Some(place) => place,
+            None => {
+                let receiver = self.lower_expr(receiver_expr)?;
+                self.temp_with(Rvalue::Use(receiver), receiver_ty, span, false)?
+            }
+        };
         // The prelude orders the carrying variant first.
         let some_block = self.new_block(span)?;
         let none_block = self.new_block(span)?;
@@ -3281,7 +3306,25 @@ impl Walker<'_, '_> {
         let scrutinee_ty = self.sub(scrutinee_unsub)?;
         let operand = self.lower_expr(scrutinee)?;
         let scrutinee_place = self.temp_with(Rvalue::Use(operand), scrutinee_ty, span, false)?;
-        let enum_adt = self.enum_adt_of(scrutinee_ty);
+        // A shared reference scrutinee switches on the referenced enum:
+        // the arm patterns describe the inner type, so the dispatch
+        // reads through the reference in place.
+        let ref_inner = match self.driver.view.ty_kind(scrutinee_ty) {
+            Some(Ty::Ref {
+                inner,
+                mutable: false,
+                ..
+            }) => Some(*inner),
+            _ => None,
+        };
+        let (switch_place, switch_ty) = match ref_inner {
+            Some(inner) if self.enum_adt_of(inner).is_some() => {
+                let deref = self.push_place(PlaceKind::Deref(scrutinee_place), inner)?;
+                (deref, inner)
+            }
+            _ => (scrutinee_place, scrutinee_ty),
+        };
+        let enum_adt = self.enum_adt_of(switch_ty);
         let result = if self.unit_result(ty) {
             None
         } else {
@@ -3292,8 +3335,8 @@ impl Walker<'_, '_> {
             None => None,
         };
         let ctx = MatchCtx {
-            scrutinee: scrutinee_place,
-            scrutinee_ty,
+            scrutinee: switch_place,
+            scrutinee_ty: switch_ty,
             result: result_place,
             span,
         };
@@ -3311,7 +3354,7 @@ impl Walker<'_, '_> {
                 let targets = self.push_bb_targets(&arm_blocks)?;
                 self.terminate(
                     TerminatorKind::SwitchVariant {
-                        place: scrutinee_place,
+                        place: ctx.scrutinee,
                         targets,
                         fallback,
                     },
