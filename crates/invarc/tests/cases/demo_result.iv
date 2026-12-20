@@ -24,7 +24,7 @@ fn main() -> i32 {
     }
     let outcome = divide(10, 0);
     io::println(outcome.is_err());
-    match outcome.ok() {
+    match (move outcome).ok() {
         Option::Some(value) => io::println(value),
         Option::None => io::println(1),
     }

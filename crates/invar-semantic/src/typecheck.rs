@@ -7273,6 +7273,11 @@ impl Checker<'_, '_> {
             return self.check_local_callee(local, args, span);
         }
         let module = self.body.module;
+        // The first resolution attempt runs silently: a path whose
+        // head names a data type resolves its associated functions
+        // through the implementation table, and the recorded rejection
+        // of the resolver would otherwise poison the session even
+        // though the associated call resolves.
         let resolution = resolve_path(
             self.interner,
             self.program,
@@ -7280,7 +7285,7 @@ impl Checker<'_, '_> {
             module,
             &buffer[..count],
             span,
-            self.diags,
+            &mut Diagnostics::new(),
         );
         match resolution {
             Ok(Res::Item(def)) => {
@@ -7323,8 +7328,18 @@ impl Checker<'_, '_> {
                 {
                     return call;
                 }
-                // The resolver recorded the rejection; the session flag
-                // follows it.
+                // The recovery found no associated function, so the
+                // original rejection belongs to the session: the
+                // resolution runs again against the real collector.
+                let _ = resolve_path(
+                    self.interner,
+                    self.program,
+                    self.registry,
+                    module,
+                    &buffer[..count],
+                    span,
+                    self.diags,
+                );
                 self.failed = true;
                 self.poison_expr(span)
             }

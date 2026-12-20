@@ -3930,6 +3930,19 @@ impl Walker<'_, '_> {
             },
             span,
         )?;
+        self.current = missing;
+        // The failing variant is rebuilt inside the function result
+        // and returned to the caller. The exit runs before the
+        // carrying path declares its payload temporary, so the
+        // destruction sequence names only locals whose storage the
+        // switch already made live on this path.
+        self.emit_failing_result(scrutinee, span)?;
+        self.exit_all_emit()?;
+        self.terminate(TerminatorKind::Return, span)?;
+        let resume = self.new_block(span)?;
+        // The join is allocated after both branch tails so each
+        // enters it with a forward edge.
+        let join = self.new_block(span)?;
         self.current = carrying;
         let downcast = self.push_place(
             PlaceKind::Downcast {
@@ -3948,18 +3961,6 @@ impl Walker<'_, '_> {
         )?;
         let value = self.read_place(payload_field)?;
         let result = self.temp_with(Rvalue::Use(value), payload_field_ty, span, false)?;
-        let carrying_tail = self.current;
-        self.current = missing;
-        // The failing variant is rebuilt inside the function result
-        // and returned to the caller.
-        self.emit_failing_result(scrutinee, span)?;
-        self.exit_all_emit()?;
-        self.terminate(TerminatorKind::Return, span)?;
-        let resume = self.new_block(span)?;
-        // The join is allocated after both branch tails so each
-        // enters it with a forward edge.
-        let join = self.new_block(span)?;
-        self.current = carrying_tail;
         self.goto(join, span)?;
         self.current = resume;
         self.goto(join, span)?;

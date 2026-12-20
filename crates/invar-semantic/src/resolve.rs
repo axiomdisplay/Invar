@@ -418,6 +418,63 @@ impl Program {
             .map(|(_, pair)| pair.1)
     }
 
+    /// Declares or adopts a nested module of one module.
+    ///
+    /// # How It Works
+    ///
+    /// A nested module carries the declarations of an inline module
+    /// body: it owns no file of its own. A child of the name that
+    /// exists already, whether a file module or another inline
+    /// module, is adopted, because the tree shares intermediate
+    /// nodes; its items keep registering into the shared child.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArenaError`] when the path run or a module table
+    /// exceeds its storage.
+    pub fn declare_nested_module(
+        &mut self,
+        parent: ModuleId,
+        name: Symbol,
+    ) -> Result<ModuleId, ArenaError> {
+        if let Some(child) = self.child_module(parent, name) {
+            return Ok(child);
+        }
+        let mut count = 0u32;
+        let start = self.symbols.next_index();
+        if let Some(parent_path) = self.module_path_buf(parent) {
+            for &symbol in parent_path.as_slice() {
+                self.symbols.try_push(symbol)?;
+                count += 1;
+            }
+        }
+        self.symbols.try_push(name)?;
+        count += 1;
+        let empty_items = List::<DefId>::from_positions(self.def_runs.next_index(), 0);
+        let empty_imports =
+            List::<Index<ImportEntry>>::from_positions(self.import_runs.next_index(), 0);
+        let empty_children =
+            List::<(Symbol, ModuleId)>::from_positions(self.child_runs.next_index(), 0);
+        let child = self.modules.try_push(ModuleData {
+            path: List::from_positions(start, count),
+            file: None,
+            items: empty_items,
+            imports: empty_imports,
+            children: empty_children,
+        })?;
+        let child_id = child.position();
+        let no_children =
+            List::<(Symbol, ModuleId)>::from_positions(self.child_runs.next_index(), 0);
+        let existing = self
+            .module_data(parent)
+            .map_or(no_children, |data| data.children);
+        let children = append_run(&mut self.child_runs, existing, (name, child_id))?;
+        if let Some(data) = self.module_data_mut(parent) {
+            data.children = children;
+        }
+        Ok(child_id)
+    }
+
     /// Finds the import binding of a module by bound name.
     ///
     /// The entry is copied, because entries are small values and the
@@ -829,7 +886,7 @@ pub fn resolve_file(
     diags: &mut Diagnostics,
 ) -> Result<ModuleId, Reported> {
     let module = register_module(interner, program, file, ast, diags)?;
-    register_items(interner, program, file, module, ast, diags)?;
+    register_items(interner, program, file, module, ast, ast.items, diags)?;
     Ok(module)
 }
 
@@ -1215,9 +1272,10 @@ fn register_items(
     file: FileId,
     module: ModuleId,
     ast: &AstOutput,
+    items: List<Item>,
     diags: &mut Diagnostics,
 ) -> Result<(), Reported> {
-    for (item_index, item) in ast.items_arena.iter_list(ast.items) {
+    for (item_index, item) in ast.items_arena.iter_list(items) {
         match item.kind {
             ItemKind::Fn(inner) => {
                 register_def(
@@ -1346,12 +1404,16 @@ fn register_items(
             ItemKind::Use(inner) => {
                 register_use(interner, program, module, ast, &inner, diags)?;
             }
-            ItemKind::Module { .. } => {
+            ItemKind::Module(inner) => {
                 // The declarations of an inline module body belong to a
-                // nested module of the program tree. This resolver
-                // version models one module per file, so the body is
-                // carried by the tree for the phase that models nested
-                // modules and registers nothing here.
+                // nested module of the program tree: the child module
+                // is declared under the current module, and the body
+                // registers into it, so module qualified paths resolve
+                // through the tree and its visibility rule applies.
+                let child = program
+                    .declare_nested_module(module, inner.name.sym)
+                    .map_err(|error| arena_failed(diags, item.span, error))?;
+                register_items(interner, program, file, child, ast, inner.items, diags)?;
             }
         }
     }
