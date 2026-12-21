@@ -160,6 +160,7 @@ use core::fmt;
 use invar_arena::{Arena, Index, List, Range, Symbol};
 use invar_diagnostics::{Diagnostics, FileId, Reported, Span};
 use invar_frontend::ast::{BinOp, UnOp};
+use invar_semantic::builtins::BuiltinId;
 use invar_semantic::resolve::DefId;
 use invar_semantic::typecheck::{
     ConstValue, FnCallee, TypedArm, TypedArmId, TypedBlock, TypedBlockId, TypedBody, TypedExpr,
@@ -352,6 +353,9 @@ const CODE_INTERNAL: u32 = 699;
 /// type parameter bound of the checker, so a longer substitution can
 /// never match a signature.
 const MAX_SUBST_ARGS: usize = 16;
+
+/// Maximum number of borrow temporaries one body lowering records.
+const MAX_BORROW_TEMPS: usize = 256;
 
 /// Maximum number of monomorphized functions of one module.
 const MAX_FUNCTIONS: u32 = 1 << 20;
@@ -1035,6 +1039,14 @@ struct Walker<'d, 'v> {
     result_ty: TyId,
     /// The number of parameters.
     params: u32,
+    /// The locals that hold borrow temporaries created by the walk.
+    /// A receiver temporary feeds one call, so the call finishes its
+    /// loan region right after the call; a reference that escapes
+    /// into a binding is a named local instead and never appears
+    /// here.
+    borrow_temps: [u32; MAX_BORROW_TEMPS],
+    /// The number of recorded borrow temporaries.
+    borrow_temp_count: usize,
 }
 
 /// Lowers one typed body of one instantiation into a MIR body.
@@ -1113,6 +1125,8 @@ fn lower_body(
         subst_count,
         result_ty,
         params,
+        borrow_temps: [0; MAX_BORROW_TEMPS],
+        borrow_temp_count: 0,
     };
     walker.lower_fn(entry_block, span)?;
     let Walker { body, .. } = walker;
@@ -1574,10 +1588,32 @@ impl Walker<'_, '_> {
         self.emit(StatementKind::Assign { place, value }, span)?;
         if borrow {
             self.drops.declare_borrow_local(local, span);
+            if self.borrow_temp_count < self.borrow_temps.len() {
+                self.borrow_temps[self.borrow_temp_count] = local;
+                self.borrow_temp_count += 1;
+            }
         } else {
             self.drops.declare_local(local, span);
         }
         Ok(place)
+    }
+
+    /// Ends the loan region of a borrow temporary after the call that
+    /// consumed its reference.
+    ///
+    /// A receiver temporary of a method call feeds one call, so its
+    /// loan region ends when the call returns: a later statement may
+    /// loan the same place again, which a scope wide region would
+    /// reject. The drop elaboration still ends the region again at its
+    /// scope exit, which is a no-op for the region it already ended.
+    fn end_borrow_temp(&mut self, local: u32, span: Span) -> Result<(), Reported> {
+        if !self.borrow_temps[..self.borrow_temp_count].contains(&local) {
+            return Ok(());
+        }
+        if let Some(place) = local_place(&mut self.body, local) {
+            self.emit(StatementKind::EndBorrow(place), span)?;
+        }
+        Ok(())
     }
 
     /// The place of one local slot.
@@ -2288,38 +2324,68 @@ impl Walker<'_, '_> {
             }
             Some(Ty::Slice(element)) => {
                 let element = *element;
-                let idx_local = self.lower_index_local(index, span)?;
-                let idx_place = self.local_place(idx_local)?;
-                let len_place =
-                    self.temp_with(Rvalue::Len(base_place), synthetic_ty(), span, false)?;
-                let cmp_place = self.temp_with(
-                    Rvalue::BinaryOp {
-                        op: BinOpMir::Lt,
-                        checked: false,
-                        lhs: Operand::Copy(idx_place),
-                        rhs: Operand::Copy(len_place),
-                    },
-                    synthetic_ty(),
-                    span,
-                    false,
-                )?;
-                self.bounds_check(cmp_place, span)?;
-                let place = self.temp_with(
-                    Rvalue::SliceElem {
-                        base: base_place,
-                        index: idx_local,
-                    },
-                    element,
-                    span,
-                    false,
-                )?;
-                self.read_place(place)
+                self.lower_sequence_elem(base_place, index, element, span)
+            }
+            Some(Ty::Builtin {
+                id: BuiltinId::Vec,
+                args,
+                ..
+            }) => {
+                // A vector indexes through the same checked element
+                // read as a slice: the machine projects into the
+                // sequence the receiver already holds.
+                let Some(element) = self.driver.view.ty_arg(*args, 0) else {
+                    return Err(self.fail(
+                        CODE_EXPRESSION,
+                        format_args!("the indexed vector carries no element type"),
+                    ));
+                };
+                self.lower_sequence_elem(base_place, index, element, span)
             }
             _ => Err(self.fail(
                 CODE_EXPRESSION,
                 format_args!("the indexed container is neither array nor slice"),
             )),
         }
+    }
+
+    /// Lowers one checked element read of a slice or vector base.
+    ///
+    /// The length read of the sequence feeds one bounds comparison,
+    /// whose failure branches to the index trap; the element itself is
+    /// the slice element rvalue of the base place.
+    fn lower_sequence_elem(
+        &mut self,
+        base_place: PlaceId,
+        index: TypedExprId,
+        element: TyId,
+        span: Span,
+    ) -> Result<Operand, Reported> {
+        let idx_local = self.lower_index_local(index, span)?;
+        let idx_place = self.local_place(idx_local)?;
+        let len_place = self.temp_with(Rvalue::Len(base_place), synthetic_ty(), span, false)?;
+        let cmp_place = self.temp_with(
+            Rvalue::BinaryOp {
+                op: BinOpMir::Lt,
+                checked: false,
+                lhs: Operand::Copy(idx_place),
+                rhs: Operand::Copy(len_place),
+            },
+            synthetic_ty(),
+            span,
+            false,
+        )?;
+        self.bounds_check(cmp_place, span)?;
+        let place = self.temp_with(
+            Rvalue::SliceElem {
+                base: base_place,
+                index: idx_local,
+            },
+            element,
+            span,
+            false,
+        )?;
+        self.read_place(place)
     }
 
     /// Lowers one explicit dereference in value mode.
@@ -2880,7 +2946,15 @@ impl Walker<'_, '_> {
     ) -> Result<CalleeMir, Reported> {
         let def = match actuals.first() {
             Some(receiver) => {
-                let target = self.driver.view.trait_method_target(def, *receiver);
+                // The receiver of a shared or exclusive trait method is
+                // a reference type, while the implementation table
+                // stores the implemented types; the lookup strips one
+                // reference level first, mirroring the checker.
+                let implemented = match self.driver.view.ty_kind(*receiver) {
+                    Some(Ty::Ref { inner, .. }) => *inner,
+                    _ => *receiver,
+                };
+                let target = self.driver.view.trait_method_target(def, implemented);
                 target.unwrap_or(def)
             }
             None => def,
@@ -3027,6 +3101,13 @@ impl Walker<'_, '_> {
             span,
         )?;
         self.current = next;
+        // A receiver that a borrow temporary staged for this call ends
+        // its loan region with the call.
+        if let Some(Operand::Copy(place) | Operand::Move(place)) = operands.first()
+            && let Some(local) = place_root_of(&self.body, *place)
+        {
+            self.end_borrow_temp(local, span)?;
+        }
         self.read_place(destination_place)
     }
 
@@ -3058,6 +3139,13 @@ impl Walker<'_, '_> {
                 span,
             )?;
             self.current = next;
+            // The iterator receiver borrow of one step of the walk ends
+            // with the step, so the next step borrows freshly.
+            if let Some(Operand::Copy(place) | Operand::Move(place)) = operands.first()
+                && let Some(local) = place_root_of(&self.body, *place)
+            {
+                self.end_borrow_temp(local, span)?;
+            }
             return self.read_place(destination_place);
         }
         let callee = CalleeMir::Builtin(func);
@@ -3080,32 +3168,31 @@ impl Walker<'_, '_> {
         };
         let receiver_expr_ty = self.expr_ty(receiver_expr)?;
         let receiver_ty = self.sub(receiver_expr_ty)?;
-        // Stage the receiver. A named local whose payload field is
-        // `Copy` is read in place: the dispatch reads the discriminant
-        // and the payload copies out, so the binding keeps its value
-        // for later uses and its own destruction. Every other
-        // receiver is staged in a temporary, which moves it.
-        let in_place = match self.expr(receiver_expr)?.kind {
-            TypedExprKind::Local(local) => {
-                let place = self.local_place(local + 1)?;
-                let downcast = self.push_place(
-                    PlaceKind::Downcast {
-                        base: place,
-                        variant: 0,
-                    },
-                    receiver_ty,
-                )?;
-                let payload_field_ty = self.variant_or_field_ty(downcast, 0, 0)?;
-                self.driver.view.is_copy(payload_field_ty).then_some(place)
+        // A copy receiver that is itself a plain local reads through
+        // an in place downcast, so the value stays in its own slot
+        // and the payload copies out, which keeps the binding live for
+        // later uses and its own destruction. Every other receiver is
+        // staged in a temporary, which moves it.
+        let mut receiver_place = None;
+        if let TypedExprKind::Local(local) = self.expr(receiver_expr)?.kind {
+            let place = self.local_place(local + 1)?;
+            let downcast = self.push_place(
+                PlaceKind::Downcast {
+                    base: place,
+                    variant: 0,
+                },
+                receiver_ty,
+            )?;
+            let payload_field_ty = self.variant_or_field_ty(downcast, 0, 0)?;
+            if self.driver.view.is_copy(payload_field_ty) {
+                receiver_place = Some(place);
             }
-            _ => None,
-        };
-        let receiver_place = match in_place {
-            Some(place) => place,
-            None => {
-                let receiver = self.lower_expr(receiver_expr)?;
-                self.temp_with(Rvalue::Use(receiver), receiver_ty, span, false)?
-            }
+        }
+        let receiver_place = if let Some(place) = receiver_place {
+            place
+        } else {
+            let receiver = self.lower_expr(receiver_expr)?;
+            self.temp_with(Rvalue::Use(receiver), receiver_ty, span, false)?
         };
         // The prelude orders the carrying variant first.
         let some_block = self.new_block(span)?;

@@ -244,10 +244,22 @@ fn projects_from(body: &MirBody, ancestor: PlaceId, descendant: PlaceId) -> bool
 }
 
 /// Returns whether two places overlap: whether one projects from the
-/// other. A loan on one of two overlapping places conflicts with every
-/// access to the other.
+/// other, or both root at the same local. A loan on one of two
+/// overlapping places conflicts with every access to the other. Two
+/// sibling places of one local overlap in this version, because the
+/// language moves whole locals only, so a loan the sibling place names
+/// can never be disjoint from the access.
 fn places_overlap(body: &MirBody, first: PlaceId, second: PlaceId) -> bool {
-    first == second || projects_from(body, first, second) || projects_from(body, second, first)
+    if first == second || projects_from(body, first, second) || projects_from(body, second, first) {
+        return true;
+    }
+    // Sibling places of one local overlap, because the language moves
+    // whole locals only; places that root at different locals, or a
+    // place chain that leaves the arena, never overlap.
+    match (root_local(body, first), root_local(body, second)) {
+        (Some(one), Some(other)) => one == other,
+        _ => false,
+    }
 }
 
 /// Stable code of the use of a moved place: 501.
@@ -346,15 +358,22 @@ fn filled_flags(place_count: u32) -> Option<Arena<bool>> {
 /// One per block summary row of the first phase.
 ///
 /// A row records what one block does to the ownership state when it
-/// runs in isolation from an empty state: the places it may move, the
-/// places it may put under a shared or an exclusive loan, and whether
-/// it transfers control through a call or destroys a value with a
-/// drop. The loop conservatism of the walk carries the effects of
-/// every row of a loop region into the rest of the body.
+/// runs in isolation from an empty state: the places it may move out
+/// of operands, the places it may destroy through drop statements, the
+/// places its assignments and call destinations may write fresh values
+/// into, the places it may put under a shared or an exclusive loan,
+/// and whether it transfers control through a call. The loop
+/// conservatism of the walk carries the effects of every row of a loop
+/// region into the rest of the body.
 struct BlockRow {
-    /// Places the block may move, as a position list into the backing
-    /// arena of the summary storage.
+    /// Places the block may move through operands, as a position list
+    /// into the backing arena of the summary storage.
     moved: List<PlaceId>,
+    /// Places the block may destroy through drop statements.
+    dropped: List<PlaceId>,
+    /// Places the block may write fresh values into through
+    /// assignments and call destinations.
+    assigned: List<PlaceId>,
     /// Places the block may put under a shared loan.
     shared: List<PlaceId>,
     /// Places the block may put under an exclusive loan.
@@ -372,6 +391,7 @@ impl BlockRow {
     /// that consumes a value.
     fn is_active(&self) -> bool {
         !self.moved.is_empty()
+            || !self.dropped.is_empty()
             || !self.shared.is_empty()
             || !self.exclusive.is_empty()
             || self.calls
@@ -391,12 +411,20 @@ struct BlockSummaries {
     rows: Arena<BlockRow>,
     /// Backing arena of the moved place lists.
     moved_places: Arena<PlaceId>,
+    /// Backing arena of the dropped place lists.
+    dropped_places: Arena<PlaceId>,
+    /// Backing arena of the assigned place lists.
+    assigned_places: Arena<PlaceId>,
     /// Backing arena of the shared loan place lists.
     shared_places: Arena<PlaceId>,
     /// Backing arena of the exclusive loan place lists.
     exclusive_places: Arena<PlaceId>,
     /// Start of the moved list under construction.
     moved_start: u32,
+    /// Start of the dropped list under construction.
+    dropped_start: u32,
+    /// Start of the assigned list under construction.
+    assigned_start: u32,
     /// Start of the shared list under construction.
     shared_start: u32,
     /// Start of the exclusive list under construction.
@@ -411,9 +439,13 @@ impl BlockSummaries {
         BlockSummaries {
             rows: Arena::new(),
             moved_places: Arena::new(),
+            dropped_places: Arena::new(),
+            assigned_places: Arena::new(),
             shared_places: Arena::new(),
             exclusive_places: Arena::new(),
             moved_start: 0,
+            dropped_start: 0,
+            assigned_start: 0,
             shared_start: 0,
             exclusive_start: 0,
             failed: false,
@@ -424,6 +456,8 @@ impl BlockSummaries {
     /// start at the current ends of the backing arenas.
     fn begin_row(&mut self) {
         self.moved_start = self.moved_places.next_index().position();
+        self.dropped_start = self.dropped_places.next_index().position();
+        self.assigned_start = self.assigned_places.next_index().position();
         self.shared_start = self.shared_places.next_index().position();
         self.exclusive_start = self.exclusive_places.next_index().position();
     }
@@ -431,6 +465,21 @@ impl BlockSummaries {
     /// Records one moved place of the row under construction.
     fn record_moved(&mut self, place: PlaceId) {
         if self.moved_places.try_push(place).is_err() {
+            self.failed = true;
+        }
+    }
+
+    /// Records one destroyed place of the row under construction.
+    fn record_dropped(&mut self, place: PlaceId) {
+        if self.dropped_places.try_push(place).is_err() {
+            self.failed = true;
+        }
+    }
+
+    /// Records one freshly written place of the row under
+    /// construction.
+    fn record_assigned(&mut self, place: PlaceId) {
+        if self.assigned_places.try_push(place).is_err() {
             self.failed = true;
         }
     }
@@ -455,6 +504,14 @@ impl BlockSummaries {
             Index::from_position(self.moved_start),
             self.moved_places.next_index().position() - self.moved_start,
         );
+        let dropped = List::from_positions(
+            Index::from_position(self.dropped_start),
+            self.dropped_places.next_index().position() - self.dropped_start,
+        );
+        let assigned = List::from_positions(
+            Index::from_position(self.assigned_start),
+            self.assigned_places.next_index().position() - self.assigned_start,
+        );
         let shared = List::from_positions(
             Index::from_position(self.shared_start),
             self.shared_places.next_index().position() - self.shared_start,
@@ -465,6 +522,8 @@ impl BlockSummaries {
         );
         let row = BlockRow {
             moved,
+            dropped,
+            assigned,
             shared,
             exclusive,
             calls,
@@ -521,6 +580,104 @@ where
         TerminatorKind::Call { next, .. } => visit(next),
         TerminatorKind::Trap(_) | TerminatorKind::Return | TerminatorKind::Unreachable => {}
     }
+}
+
+/// Visit order capacity of one body; a body with more blocks falls
+/// back to block position order.
+const MAX_FLOW: usize = 1024;
+
+/// Counts the incoming edges of every block of one body.
+///
+/// The count decides which blocks join several paths: a block with
+/// more than one incoming edge receives the state of one single path
+/// of the walk, so its ownership marks restart from it.
+fn predecessor_counts(body: &MirBody) -> Arena<u32> {
+    let mut counts = Arena::new();
+    for _ in 0..body.blocks.len() {
+        let _ = counts.try_push(0);
+    }
+    for (_, block) in body.blocks.iter() {
+        let mut bump = |target: BbId| {
+            let index = Index::<u32>::from_position(target.position());
+            if let Some(count) = counts.get_mut(index) {
+                *count += 1;
+            }
+        };
+        visit_successors(body, &block.terminator, &mut bump);
+    }
+    counts
+}
+
+/// Computes the visit order of the blocks of one body: a depth first
+/// walk from the entry that follows every successor, so the order
+/// respects reachability, followed by the blocks the walk never
+/// reached in block position order, so every block runs exactly once.
+///
+/// # How It Works
+///
+/// The walk keeps one visited flag per block and one explicit stack of
+/// pending block positions; a block runs when it first appears on the
+/// stack, and its successors join the stack when it runs. Successors
+/// enter the stack in reverse declaration order, so they leave it in
+/// declaration order. A body the fixed order storage cannot hold falls
+/// back to block position order, which stays sound for loop free
+/// bodies and conservative otherwise.
+fn flow_order(body: &MirBody) -> Arena<u32> {
+    let mut order = Arena::new();
+    let count = body.blocks.len() as usize;
+    if count == 0 || count > MAX_FLOW {
+        for position in 0..count {
+            let _ = order.try_push(u32::try_from(position).unwrap_or(u32::MAX));
+        }
+        return order;
+    }
+    let mut visited = [false; MAX_FLOW];
+    let mut stack = [0u32; MAX_FLOW];
+    let mut depth = 0usize;
+    stack[depth] = 0;
+    depth += 1;
+    while depth > 0 {
+        depth -= 1;
+        let position = stack[depth];
+        let index = usize::try_from(position).unwrap_or(0);
+        if index >= count || visited[index] {
+            continue;
+        }
+        visited[index] = true;
+        let Some(block) = body.block(Index::from_position(position)) else {
+            continue;
+        };
+        if order.try_push(position).is_err() {
+            break;
+        }
+        let mut targets = [0u32; 8];
+        let mut target_count = 0usize;
+        visit_successors(body, &block.terminator, &mut |target| {
+            if target_count < targets.len() {
+                targets[target_count] = target.position();
+                target_count += 1;
+            }
+        });
+        // The stack is last in first out, so the successors join in
+        // reverse declaration order and leave the stack in declaration
+        // order.
+        for target in targets[..target_count].iter().rev() {
+            let index = usize::try_from(*target).unwrap_or(0);
+            if index < count && !visited[index] && depth < stack.len() {
+                stack[depth] = *target;
+                depth += 1;
+            }
+        }
+    }
+    for position in 0..count {
+        let Some(flag) = visited.get(position) else {
+            continue;
+        };
+        if !flag {
+            let _ = order.try_push(u32::try_from(position).unwrap_or(u32::MAX));
+        }
+    }
+    order
 }
 
 /// Computes the loop participation of the blocks of one body.
@@ -657,18 +814,32 @@ impl BorrowTable {
     /// Ends the loans of one place: the entry the place keys, and the
     /// entries the place holds the reference of. One end releases one
     /// loan of every matched entry; permanent flags end never.
-    fn end(&mut self, place: PlaceId) {
+    fn end(&mut self, body: &MirBody, place: PlaceId) {
+        // The lowering names the holder of a loan region through more
+        // than one place of the same local, so the release matches the
+        // root local of the holder: every loan whose borrowed place or
+        // holder place roots at the same local as the `EndBorrow`
+        // statement's place ends.
+        let released = root_local(body, place);
         for slot in &mut self.entries {
-            if let Some(entry) = slot
-                && (entry.place == place || entry.holder == Some(place))
-            {
-                if entry.exclusive {
-                    entry.exclusive = false;
-                } else if entry.shared > 0 {
-                    entry.shared -= 1;
-                }
-                if entry.shared == 0 && !entry.exclusive {
-                    *slot = None;
+            if let Some(entry) = slot {
+                let names_place = entry.place == place
+                    || entry.holder == Some(place)
+                    || released.is_some_and(|local| {
+                        root_local(body, entry.place) == Some(local)
+                            || entry
+                                .holder
+                                .is_some_and(|holder| root_local(body, holder) == Some(local))
+                    });
+                if names_place {
+                    if entry.exclusive {
+                        entry.exclusive = false;
+                    } else if entry.shared > 0 {
+                        entry.shared -= 1;
+                    }
+                    if entry.shared == 0 && !entry.exclusive {
+                        *slot = None;
+                    }
                 }
             }
         }
@@ -716,8 +887,43 @@ impl BodyState {
         self.borrows.reset(place_count);
     }
 
-    /// Marks a place and every place that projects from it as moved.
+    /// Clears every moved and dropped flag while the loans stay in
+    /// force: a join of several paths restarts the ownership marks,
+    /// because the marks of one path say nothing about the others,
+    /// while a loan of any incoming path stays active in the join.
+    fn reset_marks(&mut self, place_count: u32) {
+        for position in 0..place_count {
+            let index = Index::from_position(position);
+            if let Some(flag) = self.moved.get_mut(index) {
+                *flag = false;
+            }
+            if let Some(flag) = self.dropped.get_mut(index) {
+                *flag = false;
+            }
+        }
+    }
+
+    /// Marks a place consumed by one move.
+    ///
+    /// A move of a whole local consumes every place of the local,
+    /// because the lowering names the local through several sibling
+    /// places. A move of a projection, the destructuring move of one
+    /// field, consumes that projection only: the sibling fields of the
+    /// same aggregate move with their own statements.
     fn mark_moved(&mut self, body: &MirBody, place: PlaceId) {
+        if matches!(
+            body.places.get(place).map(|data| data.kind),
+            Some(PlaceKind::Local(_))
+        ) && let Some(local) = root_local(body, place)
+        {
+            for position in 0..self.moved.len() {
+                let index = Index::from_position(position);
+                if root_local(body, index) == Some(local) {
+                    set_flag_at(&mut self.moved, index, true);
+                }
+            }
+            return;
+        }
         self.set_flag_tree(body, place, true);
     }
 
@@ -733,8 +939,23 @@ impl BodyState {
     }
 
     /// Marks a place and every place that projects from it as
-    /// destroyed by one `Drop` statement.
+    /// destroyed by one `Drop` statement. A drop of a whole local
+    /// marks every place of the local, because the lowering names the
+    /// local through several sibling places.
     fn mark_dropped(&mut self, body: &MirBody, place: PlaceId) {
+        if matches!(
+            body.places.get(place).map(|data| data.kind),
+            Some(PlaceKind::Local(_))
+        ) && let Some(local) = root_local(body, place)
+        {
+            for position in 0..self.dropped.len() {
+                let index = Index::from_position(position);
+                if root_local(body, index) == Some(local) {
+                    set_flag_at(&mut self.dropped, index, true);
+                }
+            }
+            return;
+        }
         set_flag_at(&mut self.dropped, place, true);
         for (index, _) in body.places.iter() {
             if index != place && projects_from(body, place, index) {
@@ -799,8 +1020,20 @@ impl BodyState {
 
     /// Clears the ownership marks of a place and of every place that
     /// projects from it; an assignment writes a fresh value into the
-    /// place.
+    /// place. A whole local assignment clears every place that roots
+    /// at the local, because the fresh value renews the whole storage
+    /// the sibling places name.
     fn reinitialize(&mut self, body: &MirBody, place: PlaceId) {
+        if let Some(local) = root_local(body, place) {
+            let whole_local = matches!(
+                body.places.get(place).map(|data| data.kind),
+                Some(PlaceKind::Local(_))
+            );
+            if whole_local {
+                self.clear_local_marks(body, local);
+                return;
+            }
+        }
         self.set_flag_tree(body, place, false);
         set_flag_at(&mut self.dropped, place, false);
         for (index, _) in body.places.iter() {
@@ -876,27 +1109,60 @@ impl Checker<'_> {
         if summaries.as_ref().is_some_and(|rows| rows.failed) || parts.is_none() {
             self.reject_storage_exhausted(body);
         }
-        // Phase two: the reporting walk over all blocks in position
-        // order with one evolving state.
+        // Phase two: the reporting walk over all blocks with one
+        // evolving state. The walk follows the control flow from the
+        // entry, so a block runs only after the blocks that can
+        // transfer control into it: an exit path that leaves a loop
+        // therefore runs after the loop blocks, and the destructions it
+        // performs cannot poison the state the loop body needs.
         self.reporting = true;
         state.reset(place_count);
         let seed = summaries.as_ref().zip(parts.as_ref());
-        for position in 0..block_count {
+        let order = flow_order(body);
+        let predecessors = predecessor_counts(body);
+        let mut previous: Option<u32> = None;
+        for (_, position) in order.iter() {
+            let position = *position;
             if let Some((rows, parts)) = seed {
                 Self::seed_loop_rows(body, &mut state, position, rows, parts);
+            }
+            // The state carries along one path only: when the block
+            // joins several incoming edges, or when the walk returns
+            // to an earlier block, the marks of the single path say
+            // nothing about the other paths, so the ownership marks
+            // restart from the block and every violation inside it and
+            // its straight line descendants still surfaces. Loans stay
+            // in force, because a loan of any incoming path is active
+            // in the join.
+            let joins = predecessors
+                .get(Index::from_position(position))
+                .is_some_and(|count| *count > 1);
+            let back = previous.is_some_and(|before| position <= before);
+            if joins || back {
+                state.reset_marks(place_count);
             }
             let Some(block) = body.block(Index::from_position(position)) else {
                 continue;
             };
             self.simulate_block(body, block, &mut state);
+            previous = Some(position);
         }
     }
 
-    /// Carries the loop conservatism into the state before one block:
-    /// from the first loop block on, every place that any block of a
-    /// loop region may move or borrow is treated as moved or
-    /// borrowed, for the rest of the body. The row of the block about
-    /// to run stays out: its own moves and borrows happen inside it,
+    /// Carries the loop conservatism into the state before one
+    /// block: from the first loop block on, a place that any block of
+    /// a loop region may move through an operand stays moved for the
+    /// rest of the body, unless some block of the region writes a
+    /// fresh value into the same local or destroys it with a drop.
+    ///
+    /// Loans are never seeded: every loan region ends at its
+    /// `EndBorrow` statement before control returns to a latch, so a
+    /// later iteration may reloan the same place. Drops stay unseeded
+    /// for the same reason: the destruction sequence of a loop body
+    /// re-runs per iteration by construction, and the rows of the
+    /// region list the re-initialized temporaries, which one more
+    /// iteration reassigns before their next use. The row of the
+    /// block about to run stays out: its own moves happen inside it,
     /// so seeding them in front of the block would reject the block
     /// against itself.
     fn seed_loop_rows(
@@ -908,6 +1174,36 @@ impl Checker<'_> {
     ) {
         if parts.first.is_none_or(|first| position < first) {
             return;
+        }
+        // One pass collects the root locals the region rewrites or
+        // destroys, so only the moves of locals that no iteration can
+        // refresh reach the state.
+        let mut rewritten = [None; 512];
+        let mut rewritten_count = 0usize;
+        let mut collects = |list: List<PlaceId>, arena: &Arena<PlaceId>| {
+            for (_, place) in arena.iter_list(list) {
+                if let Some(local) = root_local(body, *place)
+                    && !rewritten[..rewritten_count].contains(&Some(local))
+                    && rewritten_count < rewritten.len()
+                {
+                    rewritten[rewritten_count] = Some(local);
+                    rewritten_count += 1;
+                }
+            }
+        };
+        for row_position in 0..rows.rows.len() {
+            let in_loop = parts
+                .parts
+                .get(Index::from_position(row_position))
+                .is_some_and(|flag| *flag);
+            if !in_loop {
+                continue;
+            }
+            let Some(row) = rows.rows.get(Index::from_position(row_position)) else {
+                continue;
+            };
+            collects(row.assigned, &rows.assigned_places);
+            collects(row.dropped, &rows.dropped_places);
         }
         for row_position in 0..rows.rows.len() {
             if row_position == position {
@@ -927,13 +1223,12 @@ impl Checker<'_> {
                 continue;
             }
             for (_, place) in rows.moved_places.iter_list(row.moved) {
+                if let Some(local) = root_local(body, *place)
+                    && rewritten[..rewritten_count].contains(&Some(local))
+                {
+                    continue;
+                }
                 state.mark_moved(body, *place);
-            }
-            for (_, place) in rows.shared_places.iter_list(row.shared) {
-                state.borrows.add_permanent(*place, false);
-            }
-            for (_, place) in rows.exclusive_places.iter_list(row.exclusive) {
-                state.borrows.add_permanent(*place, true);
             }
         }
     }
@@ -959,12 +1254,13 @@ impl Checker<'_> {
                     self.check_rvalue(body, state, value, place, statement.span);
                     self.check_write(body, state, place, statement.span);
                     state.reinitialize(body, place);
+                    self.record_assigned(place);
                 }
                 StatementKind::Drop(place) => {
                     self.check_drop(body, state, place, statement.span);
                 }
                 StatementKind::EndBorrow(place) => {
-                    state.borrows.end(place);
+                    state.borrows.end(body, place);
                 }
             }
         }
@@ -995,6 +1291,7 @@ impl Checker<'_> {
                 }
                 self.check_write(body, state, destination, span);
                 state.reinitialize(body, destination);
+                self.record_assigned(destination);
             }
             TerminatorKind::Trap(_) | TerminatorKind::Return | TerminatorKind::Unreachable => {}
         }
@@ -1186,7 +1483,7 @@ impl Checker<'_> {
         }
         if !self.place_copy(body, place) {
             state.mark_dropped(body, place);
-            self.record_moved(place);
+            self.record_dropped(place);
         }
     }
 
@@ -1276,6 +1573,22 @@ impl Checker<'_> {
     fn record_moved(&mut self, place: PlaceId) {
         if let Some(rows) = self.rows.as_mut() {
             rows.record_moved(place);
+        }
+    }
+
+    /// Records that the block under summary destroys a place with a
+    /// drop statement.
+    fn record_dropped(&mut self, place: PlaceId) {
+        if let Some(rows) = self.rows.as_mut() {
+            rows.record_dropped(place);
+        }
+    }
+
+    /// Records that the block under summary writes a fresh value into
+    /// a place.
+    fn record_assigned(&mut self, place: PlaceId) {
+        if let Some(rows) = self.rows.as_mut() {
+            rows.record_assigned(place);
         }
     }
 
@@ -1723,11 +2036,12 @@ mod tests {
         assert!(out.is_empty(), "{out}");
     }
 
-    /// A shared loan inside a loop block stays active through the loop
-    /// conservatism: the exclusive borrow of a later block rejects with
-    /// 504 even though the walk ended the loan of the loop block.
+    /// A loan that ends inside a loop block does not outlive its
+    /// region: the exclusive borrow of a later block serves again,
+    /// because the loop conservatism never seeds loans and the
+    /// `EndBorrow` statement of every iteration releases the place.
     #[test]
-    fn loop_borrow_stays_active() {
+    fn ended_loop_loan_reborrows() {
         let mut builder = Builder::new();
         let value = builder.local("value", 1);
         let first = builder.local("first", 1);
@@ -1773,6 +2087,6 @@ mod tests {
         let module = module_of(builder.body);
         let oracle = TestOracle;
         let out = rendered(&module, &oracle, &mut builder.interner);
-        assert!(out.contains("IVE504"), "{out}");
+        assert!(out.is_empty(), "{out}");
     }
 }

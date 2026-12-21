@@ -3792,6 +3792,16 @@ impl Checker<'_, '_> {
         let found_hole = self.infer_hole(found);
         if let (Some(expected_index), Some(found_index)) = (expected_hole, found_hole) {
             if self.holes_agree(expected_index, found_index) {
+                // The hole of the more specific literal kind becomes
+                // the root of the chain, so the default of the literal
+                // settles every hole that joined it; an any hole never
+                // hides the literal class of its partner.
+                let expected_any = self.body.vars[expected_index].kind == VarKind::Any;
+                let found_any = self.body.vars[found_index].kind == VarKind::Any;
+                if expected_any && !found_any {
+                    self.body.vars[expected_index].resolved = Some(found);
+                    return found;
+                }
                 self.body.vars[found_index].resolved = Some(expected);
                 return expected;
             }
@@ -5471,13 +5481,65 @@ impl Checker<'_, '_> {
         fields: List<FieldInit>,
         span: Span,
     ) -> TypedExprId {
-        let Some((def, ty)) = self.struct_lit_target(path, span) else {
+        let Some((def, explicit, explicit_count)) = self.struct_lit_def(path, span) else {
             return self.poison_expr(span);
         };
         let Some((rows, field_count)) = self.struct_field_rows(def, span) else {
             return self.poison_expr(span);
         };
-        let (pairs, pair_count) = self.struct_lit_pairs(fields, &rows, field_count, span);
+        // An explicit argument list settles every parameter up front;
+        // an omitted list is inferred from the field initializers, so
+        // both forms share one substitution accumulator.
+        let mut subst = [None; MAX_TYPE_PARAMS];
+        for position in 0..explicit_count {
+            subst[position] = Some(explicit[position]);
+        }
+        let (pairs, pair_count) =
+            self.struct_lit_pairs(fields, &rows, field_count, &mut subst, span);
+        let param_count = self.struct_param_count(def);
+        let mut args = [self.error_ty; MAX_TYPE_PARAMS];
+        let mut arg_count = 0usize;
+        if explicit_count > 0 {
+            arg_count = explicit_count;
+            args[..explicit_count].copy_from_slice(&explicit[..explicit_count]);
+        } else if param_count > 0 {
+            arg_count = param_count;
+            for position in 0..param_count {
+                let Some(bound) = subst[position].map(|ty| self.resolve_ty(ty)) else {
+                    self.report(
+                        401,
+                        span,
+                        format_args!("the type of a construction is ambiguous"),
+                    );
+                    continue;
+                };
+                if self.infer_hole(bound).is_none()
+                    && !matches!(self.arena.get(bound), Some(Ty::Error))
+                {
+                    args[position] = bound;
+                } else {
+                    self.report(
+                        401,
+                        span,
+                        format_args!("the type of a construction is ambiguous"),
+                    );
+                }
+            }
+        }
+        // A structure is no function: its instantiation travels inside
+        // the constructed type, so the worklist of the lowering stage
+        // only ever receives function definitions.
+        let Ok(list) = self.arena.push_list(&args[..arg_count]) else {
+            self.storage_failed(span);
+            return self.poison_expr(span);
+        };
+        let Ok(ty) = self.arena.intern(Ty::Adt {
+            adt: def,
+            args: list,
+        }) else {
+            self.storage_failed(span);
+            return self.poison_expr(span);
+        };
         let start = self.body.field_pairs.next_index();
         for pair in &pairs[..pair_count] {
             if self.body.field_pairs.try_push(*pair).is_err() {
@@ -5503,7 +5565,11 @@ impl Checker<'_, '_> {
     ///
     /// Records rule 442 when the path names no structure and the
     /// driver class code 800 when the argument list cannot be stored.
-    fn struct_lit_target(&mut self, path: PathId, span: Span) -> Option<(DefId, TyId)> {
+    fn struct_lit_def(
+        &mut self,
+        path: PathId,
+        span: Span,
+    ) -> Option<(DefId, [TyId; MAX_TYPE_PARAMS], usize)> {
         let node = self.body.tree().paths.get(path).copied()?;
         let mut buffer = [Symbol::from_ordinal(0); 16];
         let count = self.path_symbols(self.body.tree(), node.segments, &mut buffer)?;
@@ -5543,22 +5609,7 @@ impl Checker<'_, '_> {
                 args[position] = self.lower_annotation(nodes[position]);
             }
         }
-        if arg_count > 0 {
-            // The instantiation travels to the lowering stage.
-            let _ = self.mono.push(def, &args[..arg_count]);
-        }
-        let Ok(list) = self.arena.push_list(&args[..arg_count]) else {
-            self.storage_failed(span);
-            return None;
-        };
-        let Ok(ty) = self.arena.intern(Ty::Adt {
-            adt: def,
-            args: list,
-        }) else {
-            self.storage_failed(span);
-            return None;
-        };
-        Some((def, ty))
+        Some((def, args, arg_count))
     }
 
     /// Buffers the field rows of one structure definition.
@@ -5587,6 +5638,30 @@ impl Checker<'_, '_> {
         Some((rows, field_count))
     }
 
+    /// Counts the type parameters of one structure definition.
+    ///
+    /// The count follows the declaration, so a construction with no
+    /// explicit argument list infers exactly this many parameters
+    /// from its field initializers.
+    fn struct_param_count(&self, adt: DefId) -> usize {
+        let Some(data) = self.program.def(adt) else {
+            return 0;
+        };
+        let DefKind::Struct { file, item } = data.kind else {
+            return 0;
+        };
+        let Some(ast) = self.files.get(file) else {
+            return 0;
+        };
+        let Some(node) = ast.items_arena.get(item) else {
+            return 0;
+        };
+        let ItemKind::Struct(inner) = &node.kind else {
+            return 0;
+        };
+        TypeParams::collect(ast, inner.generics.types).count as usize
+    }
+
     /// Checks the field initializers of one structure literal.
     ///
     /// A rejected initializer keeps its position in the run with the
@@ -5603,6 +5678,7 @@ impl Checker<'_, '_> {
         fields: List<FieldInit>,
         rows: &[(Symbol, TyId)],
         field_count: usize,
+        subst: &mut [Option<TyId>; MAX_TYPE_PARAMS],
         span: Span,
     ) -> ([(u32, TypedExprId); MAX_FIELDS], usize) {
         let mut inits = [FieldInitId::from_position(0); MAX_FIELDS];
@@ -5666,7 +5742,11 @@ impl Checker<'_, '_> {
             seen[ordinal] = true;
             let value_id = self.check_expr(init.value);
             let value_ty = self.typed_ty(value_id);
-            self.unify(rows[ordinal].1, value_ty, init.span, 402);
+            // A parameter field binds its position from the value type,
+            // so a construction without an argument list infers its
+            // parameters from its initializers; a concrete field keeps
+            // the plain unification of the substitution walk.
+            self.fit_argument(rows[ordinal].1, value_ty, init.span, subst);
             pairs[pair_count] = (u32::try_from(ordinal).unwrap_or(u32::MAX), value_id);
             pair_count += 1;
         }
@@ -8460,6 +8540,9 @@ impl Checker<'_, '_> {
 
     /// Reports whether one type prints through the builtin.
     fn is_printable(&self, ty: TyId) -> bool {
+        // The hole of an inferred element must follow its binding, so a
+        // reference to a settled literal prints like the literal.
+        let ty = self.resolve_ty(ty);
         match self.arena.get(ty) {
             Some(
                 Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Byte | Ty::Str | Ty::Error,
@@ -8640,7 +8723,12 @@ impl Checker<'_, '_> {
             return Some(self.poison_expr(span));
         };
         let (sources, source_count) = self.call_sources(args, span);
-        let element = self.container_arg(container, 0);
+        // The element of the container may name an inference hole that
+        // an earlier statement of the body bound, for example the
+        // element a `try_push` argument fixed; the methods of this
+        // table read the hole through its binding, so the results they
+        // build carry the settled element.
+        let element = self.resolve_ty(self.container_arg(container, 0));
         let (arity, plan) = builtin_method_plan(func);
         self.check_method_arity(name, arity, source_count, span);
         let mut arg_ids = [TypedExprId::from_position(0); MAX_ARGS];
@@ -9875,6 +9963,10 @@ impl Checker<'_, '_> {
             .get(arg)
             .map_or(span, |node| node.span);
         self.unify(param, self.typed_ty(id), arg_span, 402);
+        // A literal argument takes its default before it settles, so
+        // the literal placeholder never survives into the lowering,
+        // which would read it as a diverging expression.
+        self.default_holes(self.typed_ty(id), arg_span);
         self.settle_value(arg, id);
         id
     }

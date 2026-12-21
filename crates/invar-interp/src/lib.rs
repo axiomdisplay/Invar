@@ -1506,7 +1506,7 @@ impl<'m, 'h> Machine<'m, 'h> {
             Rvalue::Len(place) => {
                 let sequence = self.read_place(place)?;
                 let len = match sequence {
-                    Value::Array(elements) => elements.len(),
+                    Value::Array(elements) | Value::Vec(VecVal { elements, .. }) => elements.len(),
                     Value::FatRef { len, .. } => usize::try_from(len).unwrap_or(usize::MAX),
                     _ => return Err(internal("a length read on a value that is not sized")),
                 };
@@ -1530,11 +1530,28 @@ impl<'m, 'h> Machine<'m, 'h> {
             }
             Rvalue::SliceElem { base, index } => {
                 let (body, base_position) = self.frame_ctx()?;
-                let view = self.read_place(base)?;
-                let Value::FatRef { refer, len } = view else {
-                    return Err(internal(
-                        "a slice element access on a value that is not a slice view",
-                    ));
+                // A slice view and a vector value both serve the
+                // element read: the view carries its data reference,
+                // while a vector place names its own storage, so the
+                // access projects into the sequence it already holds.
+                let resolution = self.resolve_place(base)?;
+                let (refer, len) = match self.value_at(resolution.cell, &resolution.path)? {
+                    Value::FatRef { refer, len } => (refer, len),
+                    Value::Vec(VecVal { elements, .. }) => (
+                        RefVal {
+                            cell: resolution.cell,
+                            path: resolution.path.into(),
+                            // The element read borrows nothing, so the
+                            // flag only mirrors the shared read.
+                            mutable: false,
+                        },
+                        u64::try_from(elements.len()).unwrap_or(u64::MAX),
+                    ),
+                    _ => {
+                        return Err(internal(
+                            "a slice element access on a value that is not a slice view",
+                        ));
+                    }
                 };
                 let position = self.local_bits(body, base_position, index)?;
                 if position < 0 || position >= i128::from(len) {
