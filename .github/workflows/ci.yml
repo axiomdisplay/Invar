@@ -87,6 +87,19 @@ jobs:
       - name: Run the test suites
         run: just test
 
+  fuzz:
+    name: fuzz
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+      - name: Install the task runner
+        run: cargo install just --version 1.40.0 --locked
+      - name: Run the fuzz campaign
+        run: just fuzz
+
   dependency-policy:
     name: dependency policy
     runs-on: ubuntu-latest

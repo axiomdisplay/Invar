@@ -55,7 +55,7 @@ docs:
     cargo doc --workspace --no-deps
 
 # Run the standard validation sequence.
-ci: fmt check lint test deny feature-matrix docs miri
+ci: fmt check lint test fuzz deny feature-matrix docs miri
 
 # Compile and run a single Invar source file through the abstract machine.
 run entry:
