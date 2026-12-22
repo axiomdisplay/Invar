@@ -23,17 +23,15 @@ The pipeline stages exist as eight workspace crates. The table states the status
 
 ### Known limitations
 
-1. The borrow checker is conservative and rejects some safe programs (specification section 7.6); the loop analysis currently over retains iterator loans, which rejects the array and vector iteration cases (`ctr_for_array`, `ctr_for_vec`, `ctr_vec`).
-2. Four invalid programs of the corpus are accepted instead of rejected: `err_borrow_exclusive_conflict`, `err_borrow_shared_conflict`, `err_move_while_borrowed`, `err_use_after_move`; the representation level borrow check misses them because the lowering emits one place per syntactic use of a local.
-3. Generic instantiation is incomplete: generic struct literals without explicit type arguments do not instantiate their parameters (`demo_generics`), and method calls through trait bounds inside generic functions name the bodyless declaration (`ty_generic_trait`).
-4. Ten corpus cases fail in total: the seven above, `demo_vec` (vector indexing is checked but not lowered), `ctr_for_vec`, and `ctr_vec`; 64 of the 74 cases pass.
-5. `SystemAllocator` is the only allocator; its region parameter is vacuous (`docs/decisions/DEC-006-system-allocator.md`).
-6. Native execution has evidence class E0 in this environment because no LLVM toolchain is installed; `emit-llvm` produces text only, and the emission subset currently excludes builtin, intrinsic, virtual, and iterator calls.
-7. Float rendering follows the C `%.17g` contract with a documented residual last digit risk (`docs/decisions/DEC-011-float-rendering.md`).
-8. No `noalias` metadata is emitted (specification section 26.3).
-9. The features of specification section 29 are deferred: closures, async, user allocators, raw pointers, compile time evaluation, const generics, macros, reflection, operator overloading, inline assembly, FFI, and SIMD.
-10. Program arguments are the single documented exception to arena allocation.
-11. The exact 4xx and 5xx diagnostic numbers are owned by the checking stages; the case corpus encodes the integration table.
+1. The borrow checker is conservative and rejects some safe programs (specification section 7.6); the corpus records the current accepted and rejected set, and the loop loans, the shared reference match scrutinee, and the ownership violation templates of the earlier failures are covered and passing.
+2. `SystemAllocator` is the only allocator; its region parameter is vacuous (`docs/decisions/DEC-006-system-allocator.md`).
+3. Native execution has evidence class E0 in this environment because no LLVM toolchain is installed; `emit-llvm` produces text only, and the emission subset currently excludes builtin, intrinsic, virtual, and iterator calls.
+4. Float rendering follows the C `%.17g` contract with a documented residual last digit risk (`docs/decisions/DEC-011-float-rendering.md`).
+5. No `noalias` metadata is emitted (specification section 26.3).
+6. The features of specification section 29 are deferred: closures, async, user allocators, raw pointers, compile time evaluation, const generics, macros, reflection, operator overloading, inline assembly, FFI, and SIMD.
+7. Program arguments are the single documented exception to arena allocation.
+8. The exact 4xx and 5xx diagnostic numbers are owned by the checking stages; the case corpus encodes the integration table.
+9. The fuzz campaign is a bounded search over its generators and the executed seed; it is not a whole domain proof.
 
 ## Build
 
@@ -62,6 +60,13 @@ The language case corpus lives in `crates/invarc/tests/cases/`. Each `NAME.iv` p
 cargo test -p invarc
 ```
 
+Run the property directed fuzz campaign. The suite lives under `fuzz/` and drives every feature surface of the compiler through thirteen targets with a deterministic random stream. The default campaign runs 100000 iterations and writes one artifact per finding into `fuzz/artifacts/`; see `docs/verification/VER-011-fuzz-campaign.md` for the executed evidence.
+
+```bash
+just fuzz
+just fuzz 5000 0x9E3779B9
+```
+
 Run a single Invar program through the abstract machine, or type check it, or emit LLVM IR text:
 
 ```bash
@@ -85,6 +90,7 @@ The `justfile` is the canonical task interface; CI invokes the same recipes.
 | `just udeps` | Detect unused dependencies |
 | `just feature-matrix` | Test supported feature combinations |
 | `just miri` | Run the unsafe containing crates under Miri |
+| `just fuzz` | Run the fuzz campaign of the default budget |
 | `just docs` | Build the API documentation |
 | `just ci` | Run the standard validation sequence |
 | `just run FILE` | Compile and run one Invar file |
@@ -125,6 +131,7 @@ The `justfile` is the canonical task interface; CI invokes the same recipes.
 | `crates/invar-backend` | LLVM IR text emission, C shim |
 | `crates/invarc` | Driver, prelude, case harness |
 | `crates/invarc/tests/cases` | Language test corpus |
+| `fuzz/` | Fuzz campaign suite and its findings |
 | `library/` | Prelude sources written in Invar |
 | `examples/` | Example programs |
 | `docs/` | Architecture, grammar, tour, decisions, verification |
@@ -154,3 +161,4 @@ The repository is licensed under Apache 2.0; see `LICENSE`.
 | Version | Description |
 |---|---|
 | 0.1 | Initial repository documentation for the 0.1 build. |
+| 0.2 | Corpus state raised to a complete pass; the fuzz campaign suite joined with its evidence record and the `just fuzz` recipe. |

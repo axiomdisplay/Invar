@@ -46,6 +46,10 @@ feature-matrix:
 miri:
     cargo +nightly miri test -p invar-arena -p invar-diagnostics
 
+# Run the property directed fuzz campaign of the default budget.
+fuzz iterations='100000' seed='0x1D5EA0F1':
+    cargo run --locked --quiet -p invar-fuzz --release -- --iterations {{iterations}} --seed {{seed}}
+
 # Build the API documentation.
 docs:
     cargo doc --workspace --no-deps

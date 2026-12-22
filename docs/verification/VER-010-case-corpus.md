@@ -10,9 +10,9 @@ Record the definition and the current execution status of the language case corp
 CEP-SMT VERIFICATION REPORT
 
 Target:
-    The 61 case programs and expectation files in
+    The 76 case programs and expectation files in
     crates/invarc/tests/cases/ (prefixes alg_, own_, ty_, ctr_,
-    err_), executed by the invarc case harness.
+    err_, demo_), executed by the invarc case harness.
 
 Property:
     Every case compiles and produces exactly its expected stdout,
@@ -32,7 +32,7 @@ Translation Engine:
     Not applicable.
 
 Maximum Steps:
-    61 compilations and executions.
+    76 compilations and executions.
 Maximum Path Conditions:
     One path per case.
 Maximum Loop Iterations:
@@ -43,18 +43,18 @@ Memory Limit:
     Test process default.
 
 Result:
-    E1. The harness is integrated and executes all 74 cases:
-    64 pass with their exact expectation, 10 fail. The failing
-    cases are ctr_for_array, ctr_for_vec, ctr_vec, demo_generics,
-    demo_vec, ty_generic_trait, err_borrow_exclusive_conflict,
-    err_borrow_shared_conflict, err_move_while_borrowed, and
-    err_use_after_move; four of them are accepted invalid programs
-    (an OWNERSHIP profile counterexample set) and six are output
-    mismatches of the generic and container forms. No result beyond
-    the executed cases is claimed.
+    E1. The harness is integrated and executes all 76 cases.
+    Every case passes with its exact expectation. The ten
+    acceptance failures of the earlier state (ctr_for_array,
+    ctr_for_vec, ctr_vec, demo_generics, demo_vec,
+    ty_generic_trait, and the four err_ ownership rejections)
+    were repaired, and the two fuzz regression cases
+    ctr_frame_cell_reuse and err_silent_struct_name joined
+    the corpus. No result beyond the executed cases is
+    claimed.
 
 Explored Paths:
-    Format verification of all 148 corpus files: every .iv case has
+    Format verification of all 152 corpus files: every .iv case has
     an .expected file; every .expected file carries exactly one of
     the stdout with exit, stdout with trap, or errors forms.
 Pruned Paths:
@@ -74,8 +74,7 @@ Assumptions:
 Limitations:
     Exact 4xx and 5xx diagnostic numbers are owned by the checking
     stages; the corpus encodes the integration table and any code
-    shift requires a same commit corpus update. Class E0 until
-    executed.
+    shift requires a same commit corpus update.
 
 Reproduction Command:
     cargo test -p invarc
@@ -91,3 +90,4 @@ Reproduction Command:
 | Version | Description |
 |---|---|
 | 0.1 | Initial record; corpus defined, execution pending. |
+| 0.2 | The acceptance repairs completed the corpus; all 76 cases pass, and the two fuzz regression cases joined. |

@@ -37,21 +37,22 @@ The table states each property, the subsystem that owns it, the verification met
 | Byte offset to line and column translation is exact, including clamping | invar-diagnostics | Unit tests over multi line inputs | E1 |
 | Diagnostics render in collection order with the documented format | invar-diagnostics | Unit tests comparing exact rendered output | E1 |
 | Workspace foundation suite passes | invar-arena, invar-diagnostics | `cargo test -p invar-arena -p invar-diagnostics` | E1 |
-| Checked arithmetic traps on overflow and division by zero at language level | language semantics | Corpus cases `alg_*` through the abstract machine | E0 |
-| Move and borrow rules are enforced at language level | language semantics | Corpus cases `own_`, `err_` through the compiler | E0 |
+| Checked arithmetic traps on overflow and division by zero at language level | language semantics | Corpus cases `alg_*` through the abstract machine | E1 |
+| Move and borrow rules are enforced at language level | language semantics | Corpus cases `own_`, `err_` through the compiler | E1 |
+| Each fuzz target holds its stated property across its campaign share | fuzz suite | Property directed fuzz campaign over 100000 iterations | E1 |
 | Native execution matches the abstract machine | invar-backend | Requires an LLVM toolchain; none installed | E0 |
 | Compiler internal complexity budgets | all stages | No search performed | E0 |
 
-The E0 entries are open obligations, not failures. Each names the method that would raise its class: running the corpus through `cargo test -p invarc` raises the language level rows to E1; a native toolchain raises the backend row to E1 for the executed programs.
+The E0 entries are open obligations, not failures. Each names the method that would raise its class: a native toolchain raises the backend row to E1 for the executed programs, and a per stage operation budget search raises the complexity row.
 
 ## Profile coverage
 
 | Profile | Covered by | Status |
 |---|---|---|
 | TRANSACTIONALITY | invar-arena unit tests: rejected append leaves the arena empty; failed push consumes nothing | Partial, E1 at the foundation |
-| ARITHMETIC | Language level checked, wrapping, and saturating semantics through corpus cases `alg_*` | Open, E0 pending corpus execution |
-| BOUNDS | Arena position bounds unit tests; language level index traps through `ctr_index_trap` | Partial, E1 at the foundation; language level open |
-| OWNERSHIP | Arena drop exactly once and interner symbol uniqueness unit tests | Partial, E1 at the foundation |
+| ARITHMETIC | Language level checked, wrapping, and saturating semantics through corpus cases `alg_*`; fuzz targets `generator_run` and `corpus_mutate_run` record the trap buckets | Covered, E1 |
+| BOUNDS | Arena position bounds unit tests; language level index traps through `ctr_index_trap`; fuzz targets `arena_ops` and `source_map` | Covered, E1 |
+| OWNERSHIP | Arena drop exactly once and interner symbol uniqueness unit tests; corpus cases `own_` and `err_`; fuzz target `borrow_conflicts` | Covered, E1 |
 | ACCOUNTING | Dense index versus length accounting unit test; byte coverage accounting unit test | Partial, E1 at the foundation |
 | CONTROL_FLOW | Position translation loop and diagnostic ordering unit tests | Partial, E1 at the foundation |
 | COMPLEXITY | No symbolic operation budget search performed | Open, E0 |
@@ -71,15 +72,16 @@ No profile is claimed above E1. The workspace contains no SMT solver integration
 | `VER-007-sourcemap-translation.md` | `SourceMap::line_col` | Pass within bounds, E1 |
 | `VER-008-diagnostics-rendering.md` | `Diagnostics::render` | Pass within bounds, E1 |
 | `VER-009-workspace-suite.md` | Foundation test suite execution | 26 of 26 tests pass, E1 |
-| `VER-010-case-corpus.md` | Language case corpus | Defined; execution pending harness integration, E0 |
+| `VER-010-case-corpus.md` | Language case corpus | 76 of 76 cases pass, E1 |
+| `VER-011-fuzz-campaign.md` | Fuzz campaign suite | 100000 iterations over 13 targets, no finding, E1 |
 
 ## Open obligations
 
-1. Repair the ten failing corpus cases (ctr_for_array, ctr_for_vec, ctr_vec, demo_generics, demo_vec, ty_generic_trait, and the four err_ ownership rejections) so the corpus passes completely; the current state and the failing set are recorded in VER-010.
-2. Run the corpus under `emit-llvm` and archive the emitted text.
-3. Run the suite under Miri on the unsafe containing crates, which the CI pipeline schedules.
-4. Establish native execution with an LLVM toolchain and compare against the abstract machine.
-5. Define complexity budgets per stage and search them.
+1. Run the corpus under `emit-llvm` and archive the emitted text.
+2. Run the suite under Miri on the unsafe containing crates, which the CI pipeline schedules.
+3. Establish native execution with an LLVM toolchain and compare against the abstract machine.
+4. Define complexity budgets per stage and search them.
+5. Extend the fuzz target table when a new feature surface lands, so the campaign share covers it.
 
 ## References
 
@@ -93,3 +95,4 @@ No profile is claimed above E1. The workspace contains no SMT solver integration
 | Version | Description |
 |---|---|
 | 0.1 | Initial verification plan and evidence status. |
+| 0.2 | The corpus repairs raised the language level rows to E1; the fuzz campaign record VER-011 was added. |
