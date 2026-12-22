@@ -7,10 +7,10 @@ description = "Fuzz campaign suite of the Invar compiler"
 repository.workspace = true
 
 [dependencies]
-invar-arena = { path = "../crates/invar-arena" }
-invar-diagnostics = { path = "../crates/invar-diagnostics" }
-invar-frontend = { path = "../crates/invar-frontend" }
-invarc = { path = "../crates/invarc" }
+invar-arena = { path = "../crates/invar-arena", version = "0.1" }
+invar-diagnostics = { path = "../crates/invar-diagnostics", version = "0.1" }
+invar-frontend = { path = "../crates/invar-frontend", version = "0.1" }
+invarc = { path = "../crates/invarc", version = "0.1" }
 
 [lints]
 workspace = true

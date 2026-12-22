@@ -7,7 +7,7 @@ description = "Source positions, source maps, and compilation diagnostics for th
 repository.workspace = true
 
 [dependencies]
-invar-arena = { path = "../invar-arena" }
+invar-arena = { path = "../invar-arena", version = "0.1" }
 
 [lints]
 workspace = true

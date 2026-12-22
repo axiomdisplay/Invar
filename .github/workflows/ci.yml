@@ -111,7 +111,7 @@ jobs:
       - name: Install the task runner
         run: cargo install just --version 1.40.0 --locked
       - name: Install cargo-deny
-        run: cargo install cargo-deny --version 0.18.5 --locked
+        run: cargo install cargo-deny --version 0.22.3 --locked
       - name: Run dependency policy checks
         run: just deny
 

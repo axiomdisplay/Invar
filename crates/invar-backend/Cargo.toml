@@ -7,12 +7,12 @@ description = "LLVM IR text backend of the Invar compiler"
 repository.workspace = true
 
 [dependencies]
-invar-arena = { path = "../invar-arena" }
-invar-mir = { path = "../invar-mir" }
-invar-semantic = { path = "../invar-semantic" }
+invar-arena = { path = "../invar-arena", version = "0.1" }
+invar-mir = { path = "../invar-mir", version = "0.1" }
+invar-semantic = { path = "../invar-semantic", version = "0.1" }
 
 [dev-dependencies]
-invar-diagnostics = { path = "../invar-diagnostics" }
+invar-diagnostics = { path = "../invar-diagnostics", version = "0.1" }
 
 [lints]
 workspace = true
