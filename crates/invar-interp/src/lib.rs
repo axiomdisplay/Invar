@@ -766,18 +766,22 @@ impl<'m, 'h> Machine<'m, 'h> {
             position += 1;
         }
         let (base, capacity) = if let Some(pair) = found {
-            // Remove the chunk by swapping it with the stack top.
+            // Remove the chunk by moving the stack top into its slot.
+            // The scan is a first fit, so the found position can sit
+            // anywhere below the top; overwriting the top instead of
+            // the hole would keep the found chunk inside the active
+            // range and lose the chunk that the top held.
             let top = self.free_depth - 1;
             let moved = *self
                 .bases
-                .get(Index::<Chunk>::from_position(position))
+                .get(Index::<Chunk>::from_position(top))
                 .ok_or_else(|| internal("the free chunk list is inconsistent"))?;
             if top != position {
-                let top_slot = self
+                let hole_slot = self
                     .bases
-                    .get_mut(Index::<Chunk>::from_position(top))
+                    .get_mut(Index::<Chunk>::from_position(position))
                     .ok_or_else(|| internal("the free chunk list is inconsistent"))?;
-                *top_slot = moved;
+                *hole_slot = moved;
             }
             self.free_depth -= 1;
             pair

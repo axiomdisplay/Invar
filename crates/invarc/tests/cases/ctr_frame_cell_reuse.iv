@@ -1,0 +1,40 @@
+module ctr_frame_cell_reuse;
+
+use std::io;
+use core::result::Result;
+
+trait Named {
+    fn tag(&self) -> i32;
+}
+
+struct Point {
+    x: i32,
+    y: i64,
+}
+
+impl Named for Point {
+    fn tag(&self) -> i32 {
+        3
+    }
+}
+
+fn helper_tag(named: &dyn Named) -> i32 {
+    named.tag()
+}
+
+fn plain_try(value: i32) -> Result<i32, i32> {
+    Result::Ok(value + 1)
+}
+
+fn maker(value: i32) -> Result<i32, i32> {
+    let inner = plain_try(value)?;
+    Result::Ok(inner * 2)
+}
+
+fn main() -> i32 {
+    let v5 = Point { x: 599, y: 960 };
+    let out = maker(3).unwrap();
+    io::println(out);
+    io::println(helper_tag(&v5));
+    0
+}

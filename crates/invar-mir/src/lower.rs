@@ -262,6 +262,10 @@ pub trait TypedProgramView {
     /// The identifier of the `usize` type, used for index locals.
     fn usize_ty(&self) -> TyId;
 
+    /// The identifier of the `bool` type, used for synthesized
+    /// comparison temporaries.
+    fn bool_ty(&self) -> TyId;
+
     /// The semantic type named by an identifier.
     fn ty_kind(&self, ty: TyId) -> Option<&Ty>;
 
@@ -453,15 +457,6 @@ pub fn lower_program(
 /// raises name the failing structure, and the marker names no file.
 fn marker_span() -> Span {
     Span::point(FileId::from_position(0), 0)
-}
-
-/// The stand-in type of synthesized comparisons.
-///
-/// The preinterned error type of the shared arena is `Copy` and
-/// destructor free, which is everything the consumers of those places
-/// rely on.
-fn synthetic_ty() -> TyId {
-    TyId::from_position(0)
 }
 
 /// Records a storage or limit failure and builds the error token.
@@ -2363,7 +2358,12 @@ impl Walker<'_, '_> {
     ) -> Result<Operand, Reported> {
         let idx_local = self.lower_index_local(index, span)?;
         let idx_place = self.local_place(idx_local)?;
-        let len_place = self.temp_with(Rvalue::Len(base_place), synthetic_ty(), span, false)?;
+        let len_place = self.temp_with(
+            Rvalue::Len(base_place),
+            self.driver.view.usize_ty(),
+            span,
+            false,
+        )?;
         let cmp_place = self.temp_with(
             Rvalue::BinaryOp {
                 op: BinOpMir::Lt,
@@ -2371,7 +2371,7 @@ impl Walker<'_, '_> {
                 lhs: Operand::Copy(idx_place),
                 rhs: Operand::Copy(len_place),
             },
-            synthetic_ty(),
+            self.driver.view.bool_ty(),
             span,
             false,
         )?;
@@ -2441,7 +2441,7 @@ impl Walker<'_, '_> {
                     ty: IntTy::Usize,
                 }),
             },
-            synthetic_ty(),
+            self.driver.view.bool_ty(),
             span,
             false,
         )?;
@@ -3735,7 +3735,15 @@ impl Walker<'_, '_> {
         let result = if self.unit_result(ty) && else_branch.is_some() {
             None
         } else {
-            Some(self.fresh_temp_local(ty, span)?)
+            // The result local stays undeclared until the join: a
+            // branch that breaks, continues, or returns out of the if
+            // exits scopes before any branch assigned the result, and
+            // such a jump path must not observe a drop of the
+            // unassigned result. Every path that reaches the join has
+            // assigned the result, so the declaration there is sound.
+            let local = self.fresh_local(ty, span)?;
+            self.emit(StatementKind::StorageLive(local), span)?;
+            Some(local)
         };
         let result_place = match result {
             Some(local) => Some(self.local_place(local)?),
@@ -3803,6 +3811,12 @@ impl Walker<'_, '_> {
         self.current = else_tail;
         self.goto(join, span)?;
         self.current = join;
+        if let Some(local) = result {
+            // The join has assigned the result on every path that
+            // reaches it, so the drop sequence may observe the local
+            // from here on.
+            self.drops.declare_local(local, span);
+        }
         match result_place {
             Some(place) => self.read_place(place),
             None => Ok(Operand::Const(Const::Unit)),
@@ -3827,7 +3841,15 @@ impl Walker<'_, '_> {
         let result = if self.unit_result(ty) {
             None
         } else {
-            Some(self.fresh_temp_local(ty, span)?)
+            // The result local stays undeclared until the after block:
+            // a `return` inside the body exits every scope before any
+            // `break` assigned the result, and that path must not
+            // observe a drop of the unassigned result. Every path that
+            // reaches the after block came from a `break` that assigned
+            // the result, so the declaration there is sound.
+            let local = self.fresh_local(ty, span)?;
+            self.emit(StatementKind::StorageLive(local), span)?;
+            Some(local)
         };
         let result_place = match result {
             Some(local) => Some(self.local_place(local)?),
@@ -3852,6 +3874,12 @@ impl Walker<'_, '_> {
         self.goto(header, span)?;
         self.loop_count -= 1;
         self.current = after;
+        if let Some(local) = result {
+            // The after block has assigned the result on every path
+            // that reaches it, so the drop sequence may observe the
+            // local from here on.
+            self.drops.declare_local(local, span);
+        }
         match result_place {
             Some(place) => self.read_place(place),
             None => Ok(Operand::Const(Const::Unit)),

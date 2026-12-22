@@ -481,6 +481,73 @@ fn facts_of(view: &dyn BackendView, ty: TyId) -> Result<TyFacts, EmitError> {
     })
 }
 
+/// The maximum structure depth of the plain data walk.
+const PLAIN_WALK_DEPTH: u32 = 64;
+
+/// Whether destroying one value of the type needs no runtime action.
+///
+/// Plain data owns no buffer and has no destructor, so a structural
+/// drop of it lowers to nothing. Scalars, references, slices, and
+/// borrowed views are plain directly; arrays, tuples, and ADTs are
+/// plain when every part is plain. Builtins own buffers and are never
+/// plain. `None` names an unanswerable query, which the caller treats
+/// as unsupported rather than silently plain.
+fn drop_is_noop(view: &dyn BackendView, ty: TyId, depth: u32) -> Option<bool> {
+    if depth > PLAIN_WALK_DEPTH {
+        return None;
+    }
+    match view.ty_facts(ty)? {
+        TyFacts::Bool
+        | TyFacts::Char
+        | TyFacts::Byte
+        | TyFacts::Unit
+        | TyFacts::Never
+        | TyFacts::Str
+        | TyFacts::Int(_)
+        | TyFacts::Float(_)
+        | TyFacts::Ref { .. }
+        | TyFacts::FnPtr
+        | TyFacts::FnItem { .. }
+        | TyFacts::Slice { .. }
+        | TyFacts::DynPair => Some(true),
+        TyFacts::Builtin { .. } => Some(false),
+        TyFacts::Array { element, .. } => drop_is_noop(view, element, depth + 1),
+        TyFacts::Tuple { elements } => {
+            for index in 0..elements {
+                if !drop_is_noop(view, view.ty_arg(ty, index)?, depth + 1)? {
+                    return Some(false);
+                }
+            }
+            Some(true)
+        }
+        TyFacts::Adt { def } => {
+            // A structure is plain when every field is plain; an
+            // enumeration is plain when every payload of every variant
+            // is plain.
+            if let Some(fields) = view.adt_field_count(def) {
+                for index in 0..fields {
+                    let (_, field_ty) = view.adt_field(def, index)?;
+                    if !drop_is_noop(view, field_ty, depth + 1)? {
+                        return Some(false);
+                    }
+                }
+                return Some(true);
+            }
+            let variants = view.adt_variant_count(def)?;
+            for variant in 0..variants {
+                let payloads = view.adt_variant_payload_len(def, variant)?;
+                for index in 0..payloads {
+                    let payload_ty = view.adt_variant_payload(def, variant, index)?;
+                    if !drop_is_noop(view, payload_ty, depth + 1)? {
+                        return Some(false);
+                    }
+                }
+            }
+            Some(true)
+        }
+    }
+}
+
 /// The IR type text of one builtin type, per the runtime layout
 /// contract of `invarrt.c`.
 fn builtin_text(id: BuiltinId) -> Result<&'static str, EmitError> {
@@ -1413,14 +1480,22 @@ impl<'v> FnEmitter<'_, 'v, '_, '_> {
     }
 
     /// Emits one statement. Storage markers and borrow endings carry
-    /// no machine meaning because destruction is explicit.
+    /// no machine meaning because destruction is explicit. A drop of
+    /// plain data owns no buffer and no destructor, so it lowers to
+    /// nothing; every other drop still names the missing chunk.
     fn emit_statement(&mut self, kind: &StatementKind) -> Result<(), EmitError> {
         match kind {
             StatementKind::StorageLive(_)
             | StatementKind::StorageDead(_)
             | StatementKind::EndBorrow(_) => Ok(()),
             StatementKind::Assign { place, value } => self.emit_assign(*place, value),
-            StatementKind::Drop(_) => Err(EmitError::unsupported("drop statements")),
+            StatementKind::Drop(place) => {
+                let ty = self.place_ty(*place)?;
+                match drop_is_noop(self.view, ty, 0) {
+                    Some(true) => Ok(()),
+                    _ => Err(EmitError::unsupported("drop statements")),
+                }
+            }
         }
     }
 

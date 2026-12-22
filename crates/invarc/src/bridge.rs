@@ -315,13 +315,21 @@ pub fn typecheck(session: &mut Session) -> Result<(), StageError> {
 /// The lowered module names types of that arena, which is why the
 /// program goes back into the session in its mutated form.
 pub fn lower(session: &mut Session) -> Result<(), StageError> {
-    // The `usize` type is interned before the view is built, because
-    // the view presents the identifier through a shared reference.
-    let usize_ty = match session.stages.typed.as_mut() {
-        Some(typed) => typed
-            .arena
-            .intern(Ty::Int(IntTy::Usize))
-            .map_err(|error| internal("interning the usize type", error))?,
+    // The `usize` and `bool` types are interned before the view is
+    // built, because the view presents the identifiers through a
+    // shared reference.
+    let (usize_ty, bool_ty) = match session.stages.typed.as_mut() {
+        Some(typed) => {
+            let usize_ty = typed
+                .arena
+                .intern(Ty::Int(IntTy::Usize))
+                .map_err(|error| internal("interning the usize type", error))?;
+            let bool_ty = typed
+                .arena
+                .intern(Ty::Bool)
+                .map_err(|error| internal("interning the bool type", error))?;
+            (usize_ty, bool_ty)
+        }
         None => return Err(StageError::Internal("type checking has not run".to_owned())),
     };
     let mut typed = session
@@ -335,6 +343,7 @@ pub fn lower(session: &mut Session) -> Result<(), StageError> {
             program: &session.stages.program,
             interner: &session.interner,
             usize_ty,
+            bool_ty,
         };
         lower_program(&mut view, &mut session.diagnostics)
     };
@@ -532,6 +541,8 @@ struct TypedView<'a> {
     interner: &'a Interner,
     /// The identifier of the `usize` type.
     usize_ty: TyId,
+    /// The identifier of the `bool` type.
+    bool_ty: TyId,
 }
 
 impl TypedProgramView for TypedView<'_> {
@@ -661,6 +672,10 @@ impl TypedProgramView for TypedView<'_> {
 
     fn usize_ty(&self) -> TyId {
         self.usize_ty
+    }
+
+    fn bool_ty(&self) -> TyId {
+        self.bool_ty
     }
 
     fn ty_kind(&self, ty: TyId) -> Option<&Ty> {

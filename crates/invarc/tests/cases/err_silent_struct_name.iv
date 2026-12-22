@@ -1,0 +1,10 @@
+module err_silent_struct_name;
+
+struct Holder<T> {
+    value: T,
+}
+
+fn main() -> i32 {
+    let holder = older { value: 77 };
+    holder.value
+}

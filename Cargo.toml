@@ -9,6 +9,7 @@ members = [
     "crates/invar-interp",
     "crates/invar-backend",
     "crates/invarc",
+    "fuzz",
 ]
 
 [workspace.package]

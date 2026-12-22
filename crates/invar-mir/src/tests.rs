@@ -130,6 +130,10 @@ impl TypedProgramView for StubView {
         TyId::from_position(0)
     }
 
+    fn bool_ty(&self) -> TyId {
+        TyId::from_position(0)
+    }
+
     fn ty_kind(&self, _ty: TyId) -> Option<&Ty> {
         None
     }

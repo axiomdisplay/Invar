@@ -32,6 +32,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "invar-fuzz"
+version = "0.1.0"
+dependencies = [
+ "invar-arena",
+ "invar-diagnostics",
+ "invar-frontend",
+ "invarc",
+]
+
+[[package]]
 name = "invar-interp"
 version = "0.1.0"
 dependencies = [

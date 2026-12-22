@@ -3724,6 +3724,151 @@ impl Checker<'_, '_> {
         }
     }
 
+    /// The maximum structure depth of the deep resolution walk.
+    const MAX_RESOLVE_DEPTH: u32 = 64;
+
+    /// Resolves the inference holes of one type deeply.
+    ///
+    /// The shallow [`resolve_ty`](Self::resolve_ty) follows one hole
+    /// chain, but a hole nested inside an array, a tuple, a
+    /// reference, or an argument list stays structurally visible
+    /// after the shallow pass. The deep walk resolves every nested
+    /// hole and re-interns every changed parent, so the finalized
+    /// type satisfies the documented contract that downstream stages
+    /// never observe a hole.
+    ///
+    /// An interning failure keeps the unresolved type, which surfaces
+    /// as the capacity diagnostic of the failing push elsewhere.
+    fn resolve_deep(&mut self, ty: TyId) -> TyId {
+        self.resolve_deep_at(ty, 0)
+    }
+
+    /// The depth counting worker of [`resolve_deep`](Self::resolve_deep).
+    fn resolve_deep_at(&mut self, ty: TyId, depth: u32) -> TyId {
+        if depth > Self::MAX_RESOLVE_DEPTH {
+            return ty;
+        }
+        let resolved = self.resolve_ty(ty);
+        let Some(node) = self.arena.get(resolved) else {
+            return resolved;
+        };
+        match *node {
+            Ty::Slice(element) => {
+                let inner = self.resolve_deep_at(element, depth + 1);
+                if inner == element {
+                    resolved
+                } else {
+                    self.arena.intern(Ty::Slice(inner)).unwrap_or(resolved)
+                }
+            }
+            Ty::Array { element, length } => {
+                let inner = self.resolve_deep_at(element, depth + 1);
+                if inner == element {
+                    resolved
+                } else {
+                    self.arena
+                        .intern(Ty::Array {
+                            element: inner,
+                            length,
+                        })
+                        .unwrap_or(resolved)
+                }
+            }
+            Ty::Ref {
+                region,
+                mutable,
+                inner,
+            } => {
+                let pointee = self.resolve_deep_at(inner, depth + 1);
+                if pointee == inner {
+                    resolved
+                } else {
+                    self.arena
+                        .intern(Ty::Ref {
+                            region,
+                            mutable,
+                            inner: pointee,
+                        })
+                        .unwrap_or(resolved)
+                }
+            }
+            Ty::Tuple(elements) => self.resolve_list(resolved, elements, depth, TyArena::tuple),
+            Ty::Adt { adt, args } => {
+                self.resolve_list(resolved, args, depth, |arena, args| arena.adt(adt, args))
+            }
+            Ty::Builtin { id, region, args } => {
+                self.resolve_list(resolved, args, depth, |arena, args| {
+                    arena.builtin(id, region, args)
+                })
+            }
+            Ty::Dyn { trait_def, args } => {
+                self.resolve_list(resolved, args, depth, |arena, args| {
+                    arena.dyn_trait(trait_def, args)
+                })
+            }
+            Ty::FnPtr { params, result } => {
+                let mut raw = [TyId::from_position(0); MAX_ARGS];
+                let mut count = 0usize;
+                for (_, argument) in self.arena.iter_list(params) {
+                    if count == raw.len() {
+                        return resolved;
+                    }
+                    raw[count] = *argument;
+                    count += 1;
+                }
+                let mut buffer = raw;
+                let mut changed = false;
+                for slot in buffer.iter_mut().take(count) {
+                    let inner = self.resolve_deep_at(*slot, depth + 1);
+                    changed |= inner != *slot;
+                    *slot = inner;
+                }
+                let resolved_result = self.resolve_deep_at(result, depth + 1);
+                changed |= resolved_result != result;
+                if !changed {
+                    return resolved;
+                }
+                self.arena
+                    .fn_ptr(&buffer[..count], resolved_result)
+                    .unwrap_or(resolved)
+            }
+            _ => resolved,
+        }
+    }
+
+    /// Resolves one argument list of a parent type deeply.
+    ///
+    /// The closure re-interns the parent with the resolved arguments.
+    /// When no argument changed, the parent itself returns unchanged.
+    fn resolve_list(
+        &mut self,
+        parent: TyId,
+        list: List<TyId>,
+        depth: u32,
+        intern: impl FnOnce(&mut TyArena, &[TyId]) -> Result<TyId, invar_arena::ArenaError>,
+    ) -> TyId {
+        let mut raw = [TyId::from_position(0); MAX_ARGS];
+        let mut count = 0usize;
+        for (_, argument) in self.arena.iter_list(list) {
+            if count == raw.len() {
+                return parent;
+            }
+            raw[count] = *argument;
+            count += 1;
+        }
+        let mut buffer = raw;
+        let mut changed = false;
+        for slot in buffer.iter_mut().take(count) {
+            let resolved = self.resolve_deep_at(*slot, depth + 1);
+            changed |= resolved != *slot;
+            *slot = resolved;
+        }
+        if !changed {
+            return parent;
+        }
+        intern(&mut self.arena, &buffer[..count]).unwrap_or(parent)
+    }
+
     /// Returns the variable index of one unbound inference hole.
     fn infer_hole(&self, ty: TyId) -> Option<usize> {
         let node = self.arena.get(ty)?;
@@ -5583,11 +5728,24 @@ impl Checker<'_, '_> {
             span,
             self.diags,
         );
-        let Ok(Res::Item(def)) = resolution else {
-            // The resolver recorded the rejection; the session flag
-            // follows it.
-            self.failed = true;
-            return None;
+        let def = match resolution {
+            Ok(Res::Item(def)) => def,
+            Err(Reported) => {
+                // The resolver recorded the rejection; the session flag
+                // follows it.
+                self.failed = true;
+                return None;
+            }
+            Ok(_) => {
+                // The path resolved to a local, a variant, or a builtin
+                // instead of a rejection, and the resolver records
+                // nothing for those: this site reports the failure
+                // itself, so the driver never exits with an invisible
+                // error.
+                self.report(442, span, format_args!("the path names no structure"));
+                self.failed = true;
+                return None;
+            }
         };
         let data = self.program.def(def)?;
         if !matches!(data.kind, DefKind::Struct { .. }) {
@@ -7269,42 +7427,33 @@ impl Checker<'_, '_> {
         let locals = self.body.locals.len();
         for position in 0..locals {
             let index = Index::<LocalDecl>::from_position(position);
-            let resolved = self
-                .body
-                .locals
-                .get(index)
-                .map(|decl| self.resolve_ty(decl.ty));
-            if let Some(resolved) = resolved
-                && let Some(decl) = self.body.locals.get_mut(index)
-            {
+            let Some(declared) = self.body.locals.get(index).map(|decl| decl.ty) else {
+                continue;
+            };
+            let resolved = self.resolve_deep(declared);
+            if let Some(decl) = self.body.locals.get_mut(index) {
                 decl.ty = resolved;
             }
         }
         let exprs = self.body.exprs.len();
         for position in 0..exprs {
             let index = TypedExprId::from_position(position);
-            let resolved = self
-                .body
-                .exprs
-                .get(index)
-                .map(|node| self.resolve_ty(node.ty));
-            if let Some(resolved) = resolved
-                && let Some(node) = self.body.exprs.get_mut(index)
-            {
+            let Some(declared) = self.body.exprs.get(index).map(|node| node.ty) else {
+                continue;
+            };
+            let resolved = self.resolve_deep(declared);
+            if let Some(node) = self.body.exprs.get_mut(index) {
                 node.ty = resolved;
             }
         }
         let pats = self.body.pats.len();
         for position in 0..pats {
             let index = TypedPatId::from_position(position);
-            let resolved = self
-                .body
-                .pats
-                .get(index)
-                .map(|node| self.resolve_ty(node.ty));
-            if let Some(resolved) = resolved
-                && let Some(node) = self.body.pats.get_mut(index)
-            {
+            let Some(declared) = self.body.pats.get(index).map(|node| node.ty) else {
+                continue;
+            };
+            let resolved = self.resolve_deep(declared);
+            if let Some(node) = self.body.pats.get_mut(index) {
                 node.ty = resolved;
             }
         }
