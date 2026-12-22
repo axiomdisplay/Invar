@@ -45,6 +45,8 @@
 //! all programs. It demonstrates that the exercised family of programs
 //! passes the pipeline without an internal failure.
 
+use core::fmt::Write as _;
+
 use crate::rng::Rng;
 
 /// The fixed name of the root allocator binding.
@@ -416,7 +418,7 @@ fn emit_plain_index_read(rng: &mut Rng, env: &mut Env, body: &mut String) {
     let array = rng.pick(&arrays).name;
     let name = env.fresh();
     let index = rng.between(0, 3);
-    body.push_str(&format!("    let {name}: i32 = {array}[{index}];\n"));
+    let _ = writeln!(body, "    let {name}: i32 = {array}[{index}];");
     env.bind(name, Ty::I32, false);
 }
 
@@ -435,16 +437,17 @@ fn emit_plain_shape(rng: &mut Rng, env: &mut Env, body: &mut String) {
             int_expr(rng, env, 1)
         ),
     };
-    body.push_str(&format!("    let {name} = {constructor};\n"));
+    let _ = writeln!(body, "    let {name} = {constructor};");
     env.bind(name.clone(), Ty::Shape, false);
     let bound = env.fresh();
-    body.push_str(&format!(
+    let _ = writeln!(
+        body,
         "    let {bound} = match &{name} {{\n\
          \x20       Shape::Nil => BOUND_ZERO,\n\
          \x20       Shape::Dot(radius) => *radius + BOUND_ONE,\n\
          \x20       Shape::Pair(radius, scale) => *radius + *scale,\n\
-         \x20   }};\n"
-    ));
+         \x20   }};"
+    );
     env.bind(bound, Ty::I32, false);
 }
 
@@ -455,14 +458,15 @@ fn emit_plain_while(rng: &mut Rng, env: &mut Env, body: &mut String) {
     let total = env.fresh();
     let bound = rng.between(2, 6);
     let step = rng.between(1, 3);
-    body.push_str(&format!(
+    let _ = writeln!(
+        body,
         "    let mut {counter}: i32 = 0;\n\
          \x20   let mut {total}: i32 = 0;\n\
          \x20   while {counter} < {bound} {{\n\
          \x20       {total} += {step};\n\
          \x20       {counter} += 1;\n\
-         \x20   }}\n"
-    ));
+         \x20   }}"
+    );
     env.bind(counter, Ty::I32, true);
     env.bind(total, Ty::I32, true);
 }
@@ -473,12 +477,13 @@ fn emit_plain_scope_block(rng: &mut Rng, env: &mut Env, body: &mut String) {
     let inner = env.fresh();
     let value = int_expr(rng, env, 1);
     let name = env.fresh();
-    body.push_str(&format!(
+    let _ = writeln!(
+        body,
         "    {{\n\
          \x20       let {inner}: i32 = {value};\n\
          \x20       let {name} = helper_add({inner}, BOUND_ONE);\n\
-         \x20   }}\n"
-    ));
+         \x20   }}"
+    );
     // The inner bindings die with the block, so the environment never
     // records them and no later expression can reference them.
 }
@@ -493,12 +498,13 @@ fn emit_plain_borrow(rng: &mut Rng, env: &mut Env, body: &mut String) {
     }
     let point = rng.pick(&points).name;
     let name = env.fresh();
-    body.push_str(&format!(
+    let _ = writeln!(
+        body,
         "    {{\n\
          \x20       let view = &{point};\n\
          \x20       let {name} = view.get_x();\n\
-         \x20   }}\n"
-    ));
+         \x20   }}"
+    );
     // The block scoped binding dies with the block, so the
     // environment never records it.
 }
@@ -506,10 +512,11 @@ fn emit_plain_borrow(rng: &mut Rng, env: &mut Env, body: &mut String) {
 /// Appends the allocator and string setup of a program.
 fn emit_string_setup(env: &mut Env, body: &mut String) {
     let text = env.fresh();
-    body.push_str(&format!(
+    let _ = writeln!(
+        body,
         "    let {HEAP_ROOT} = SystemAllocator::new();\n\
-         \x20   let mut {text} = String::from_str_in(\"generated\", &{HEAP_ROOT}).unwrap();\n"
-    ));
+         \x20   let mut {text} = String::from_str_in(\"generated\", &{HEAP_ROOT}).unwrap();"
+    );
     env.bind(HEAP_ROOT.to_owned(), Ty::Heap, false);
     env.bind(text, Ty::Str, true);
 }
@@ -549,7 +556,7 @@ fn emit_int_let(rng: &mut Rng, env: &mut Env, body: &mut String) {
     let value = int_expr(rng, env, MAX_EXPRESSION_DEPTH);
     let mutable = rng.one_in(3);
     let marker = if mutable { "mut " } else { "" };
-    body.push_str(&format!("    let {marker}{name}: i32 = {value};\n"));
+    let _ = writeln!(body, "    let {marker}{name}: i32 = {value};");
     env.bind(name, Ty::I32, mutable);
 }
 
@@ -557,7 +564,7 @@ fn emit_int_let(rng: &mut Rng, env: &mut Env, body: &mut String) {
 fn emit_wide_let(rng: &mut Rng, env: &mut Env, body: &mut String) {
     let name = env.fresh();
     let value = int_expr(rng, env, MAX_EXPRESSION_DEPTH);
-    body.push_str(&format!("    let {name}: i64 = ({value}) as i64;\n"));
+    let _ = writeln!(body, "    let {name}: i64 = ({value}) as i64;");
     env.bind(name, Ty::I64, false);
 }
 
@@ -565,7 +572,7 @@ fn emit_wide_let(rng: &mut Rng, env: &mut Env, body: &mut String) {
 fn emit_byte_let(rng: &mut Rng, env: &mut Env, body: &mut String) {
     let name = env.fresh();
     let value = rng.below(256);
-    body.push_str(&format!("    let {name}: u8 = {value};\n"));
+    let _ = writeln!(body, "    let {name}: u8 = {value};");
     env.bind(name, Ty::U8, false);
 }
 
@@ -573,7 +580,7 @@ fn emit_byte_let(rng: &mut Rng, env: &mut Env, body: &mut String) {
 fn emit_bool_let(rng: &mut Rng, env: &mut Env, body: &mut String) {
     let name = env.fresh();
     let value = bool_expr(rng, env, MAX_EXPRESSION_DEPTH);
-    body.push_str(&format!("    let {name}: bool = {value};\n"));
+    let _ = writeln!(body, "    let {name}: bool = {value};");
     env.bind(name, Ty::Bool, false);
 }
 
@@ -581,7 +588,7 @@ fn emit_bool_let(rng: &mut Rng, env: &mut Env, body: &mut String) {
 fn emit_float_let(rng: &mut Rng, env: &mut Env, body: &mut String) {
     let name = env.fresh();
     let value = float_expr(rng, env, MAX_EXPRESSION_DEPTH);
-    body.push_str(&format!("    let {name}: f64 = {value};\n"));
+    let _ = writeln!(body, "    let {name}: f64 = {value};");
     env.bind(name, Ty::F64, false);
 }
 
@@ -594,10 +601,11 @@ fn emit_array_let(rng: &mut Rng, env: &mut Env, body: &mut String) {
         .collect();
     let mutable = rng.one_in(2);
     let marker = if mutable { "mut " } else { "" };
-    body.push_str(&format!(
-        "    let {marker}{name}: [i32; {length}] = [{}];\n",
+    let _ = writeln!(
+        body,
+        "    let {marker}{name}: [i32; {length}] = [{}];",
         elements.join(", ")
-    ));
+    );
     env.bind(name, Ty::Array, mutable);
 }
 
@@ -610,7 +618,7 @@ fn emit_slice_let(rng: &mut Rng, env: &mut Env, body: &mut String) {
     }
     let array = rng.pick(&arrays).name;
     let name = env.fresh();
-    body.push_str(&format!("    let {name}: &[i32] = &{array};\n"));
+    let _ = writeln!(body, "    let {name}: &[i32] = &{array};");
     env.bind(name, Ty::Slice, false);
 }
 
@@ -619,9 +627,7 @@ fn emit_tuple_let(rng: &mut Rng, env: &mut Env, body: &mut String) {
     let name = env.fresh();
     let first = int_expr(rng, env, MAX_EXPRESSION_DEPTH - 1);
     let second = int_expr(rng, env, MAX_EXPRESSION_DEPTH - 1);
-    body.push_str(&format!(
-        "    let {name}: (i32, i32) = ({first}, {second});\n"
-    ));
+    let _ = writeln!(body, "    let {name}: (i32, i32) = ({first}, {second});");
     env.bind(name, Ty::Tuple, false);
 }
 
@@ -632,13 +638,11 @@ fn emit_point_let(rng: &mut Rng, env: &mut Env, body: &mut String) {
     let y = rng.between(0, 1000);
     let mutable = rng.one_in(2);
     let marker = if mutable { "mut " } else { "" };
-    body.push_str(&format!(
-        "    let {marker}{name} = Point {{ x: {x}, y: {y} }};\n"
-    ));
+    let _ = writeln!(body, "    let {marker}{name} = Point {{ x: {x}, y: {y} }};");
     env.bind(name.clone(), Ty::Point, mutable);
     if mutable && rng.one_in(2) {
         let dx = int_expr(rng, env, 1);
-        body.push_str(&format!("    {name}.shift({dx});\n"));
+        let _ = writeln!(body, "    {name}.shift({dx});");
     }
 }
 
@@ -647,12 +651,10 @@ fn emit_vec2_let(rng: &mut Rng, env: &mut Env, body: &mut String) {
     let name = env.fresh();
     let x = rng.between(1, 20);
     let y = rng.between(1, 20);
-    body.push_str(&format!(
-        "    let {name} = Vec2 {{ x: {x}.0, y: {y}.0 }};\n"
-    ));
+    let _ = writeln!(body, "    let {name} = Vec2 {{ x: {x}.0, y: {y}.0 }};");
     env.bind(name.clone(), Ty::Vec2, false);
     if rng.one_in(2) {
-        body.push_str(&format!("    io::println({name}.magnitude());\n"));
+        let _ = writeln!(body, "    io::println({name}.magnitude());");
     }
 }
 
@@ -675,7 +677,7 @@ fn emit_shape_let(rng: &mut Rng, env: &mut Env, body: &mut String) {
             int_expr(rng, env, 1)
         ),
     };
-    body.push_str(&format!("    let {name} = {constructor};\n"));
+    let _ = writeln!(body, "    let {name} = {constructor};");
     env.bind(name.clone(), Ty::Shape, false);
     let arms = match variant {
         0 => format!(
@@ -716,14 +718,15 @@ fn emit_option_work(rng: &mut Rng, env: &mut Env, body: &mut String) {
     let denominator = pick_denominator(rng);
     let call = format!("helper_divide({numerator}, {denominator})");
     if rng.one_in(3) {
-        body.push_str(&format!("    io::println({call}.unwrap());\n"));
+        let _ = writeln!(body, "    io::println({call}.unwrap());");
     } else {
-        body.push_str(&format!(
+        let _ = writeln!(
+            body,
             "    match {call} {{\n\
              \x20       Option::Some(value) => io::println(value),\n\
              \x20       Option::None => io::println(BOUND_ONE),\n\
-             \x20   }};\n"
-        ));
+             \x20   }};"
+        );
     }
 }
 
@@ -733,12 +736,13 @@ fn emit_option_work(rng: &mut Rng, env: &mut Env, body: &mut String) {
 /// of the corpus case `ctr_result_propagate`.
 fn emit_result_match(rng: &mut Rng, env: &mut Env, body: &mut String) {
     let value = int_expr(rng, env, 1);
-    body.push_str(&format!(
+    let _ = writeln!(
+        body,
         "    match helper_double({value}) {{\n\
          \x20       Result::Ok(inner) => io::println(inner),\n\
          \x20       Result::Err(code) => io::println(code),\n\
-         \x20   }};\n"
-    ));
+         \x20   }};"
+    );
 }
 
 /// Emits string growth and printing.
@@ -751,13 +755,13 @@ fn emit_string_work(rng: &mut Rng, env: &mut Env, body: &mut String) {
     let word = pick_word(rng);
     match rng.below(3) {
         0 => {
-            body.push_str(&format!("    {text}.push_str(\"{word}\");\n"));
+            let _ = writeln!(body, "    {text}.push_str(\"{word}\");");
         }
         1 => {
-            body.push_str(&format!("    io::println(&{text});\n"));
+            let _ = writeln!(body, "    io::println(&{text});");
         }
         _ => {
-            body.push_str(&format!("    io::println({text}.display());\n"));
+            let _ = writeln!(body, "    io::println({text}.display());");
             env.needs_display = true;
         }
     }
@@ -767,10 +771,11 @@ fn emit_string_work(rng: &mut Rng, env: &mut Env, body: &mut String) {
 fn emit_move_work(rng: &mut Rng, env: &mut Env, body: &mut String) {
     let name = env.fresh();
     let word = pick_word(rng);
-    body.push_str(&format!(
+    let _ = writeln!(
+        body,
         "    let {name} = String::from_str_in(\"{word}\", &{HEAP_ROOT}).unwrap();\n\
-         \x20   helper_consume(move {name});\n"
-    ));
+         \x20   helper_consume(move {name});"
+    );
 }
 
 /// Emits plain and compound assignments to an earlier mutable i32.
@@ -783,9 +788,15 @@ fn emit_assignments(rng: &mut Rng, env: &mut Env, body: &mut String) {
     let target = rng.pick(&candidates).name;
     let value = int_expr(rng, env, MAX_EXPRESSION_DEPTH - 1);
     match rng.below(3) {
-        0 => body.push_str(&format!("    {target} = {value};\n")),
-        1 => body.push_str(&format!("    {target} += {value};\n")),
-        _ => body.push_str(&format!("    {target} -= {value};\n")),
+        0 => {
+            let _ = writeln!(body, "    {target} = {value};");
+        }
+        1 => {
+            let _ = writeln!(body, "    {target} += {value};");
+        }
+        _ => {
+            let _ = writeln!(body, "    {target} -= {value};");
+        }
     }
 }
 
@@ -795,18 +806,19 @@ fn emit_while(rng: &mut Rng, env: &mut Env, body: &mut String) {
     let total = env.fresh();
     let bound = rng.between(2, 6);
     let step = rng.between(1, 3);
-    body.push_str(&format!(
+    let _ = writeln!(
+        body,
         "    let mut {counter}: i32 = 0;\n\
          \x20   let mut {total}: i32 = 0;\n\
          \x20   while {counter} < {bound} {{\n\
          \x20       {total} += {step};\n\
          \x20       {counter} += 1;\n\
-         \x20   }}\n"
-    ));
+         \x20   }}"
+    );
     env.bind(counter.clone(), Ty::I32, true);
     env.bind(total.clone(), Ty::I32, true);
     if rng.one_in(2) {
-        body.push_str(&format!("    io::println({total});\n"));
+        let _ = writeln!(body, "    io::println({total});");
     }
 }
 
@@ -815,15 +827,16 @@ fn emit_loop_break(rng: &mut Rng, env: &mut Env, body: &mut String) {
     let total = env.fresh();
     let bound = rng.between(2, 6);
     let step = rng.between(1, 3);
-    body.push_str(&format!(
+    let _ = writeln!(
+        body,
         "    let mut {total}: i32 = 0;\n\
          \x20   loop {{\n\
          \x20       {total} += {step};\n\
          \x20       if {total} >= {bound} {{\n\
          \x20           break;\n\
          \x20       }}\n\
-         \x20   }}\n"
-    ));
+         \x20   }}"
+    );
     env.bind(total, Ty::I32, true);
 }
 
@@ -833,9 +846,10 @@ fn emit_if_else(rng: &mut Rng, env: &mut Env, body: &mut String) {
     let then_value = int_expr(rng, env, 1);
     let else_value = int_expr(rng, env, 1);
     let name = env.fresh();
-    body.push_str(&format!(
-        "    let {name} = if {condition} {{ {then_value} }} else {{ {else_value} }};\n"
-    ));
+    let _ = writeln!(
+        body,
+        "    let {name} = if {condition} {{ {then_value} }} else {{ {else_value} }};"
+    );
     env.bind(name, Ty::I32, false);
 }
 
@@ -843,12 +857,13 @@ fn emit_if_else(rng: &mut Rng, env: &mut Env, body: &mut String) {
 fn emit_scope_block(rng: &mut Rng, env: &mut Env, body: &mut String) {
     let name = env.fresh();
     let value = int_expr(rng, env, 1);
-    body.push_str(&format!(
+    let _ = writeln!(
+        body,
         "    {{\n\
          \x20       let {name} = {value};\n\
          \x20       io::println({name});\n\
-         \x20   }}\n"
-    ));
+         \x20   }}"
+    );
 }
 
 /// Emits a borrow block over a `Point`, or a direct method call.
@@ -860,14 +875,15 @@ fn emit_borrow_block(rng: &mut Rng, env: &mut Env, body: &mut String) {
     }
     let point = rng.pick(&points).name;
     if rng.one_in(2) {
-        body.push_str(&format!(
+        let _ = writeln!(
+            body,
             "    {{\n\
              \x20       let view = &{point};\n\
              \x20       io::println(view.get_x());\n\
-             \x20   }}\n"
-        ));
+             \x20   }}"
+        );
     } else {
-        body.push_str(&format!("    io::println({point}.get_x());\n"));
+        let _ = writeln!(body, "    io::println({point}.get_x());");
     }
 }
 
@@ -879,7 +895,7 @@ fn emit_dyn_call(rng: &mut Rng, env: &mut Env, body: &mut String) {
         return;
     }
     let point = rng.pick(&points).name;
-    body.push_str(&format!("    io::println(helper_tag(&{point}));\n"));
+    let _ = writeln!(body, "    io::println(helper_tag(&{point}));");
 }
 
 /// Emits one print statement over an existing binding.
@@ -897,25 +913,26 @@ fn emit_print(rng: &mut Rng, env: &mut Env, body: &mut String) {
     let binding = rng.pick(&printable);
     match binding.ty {
         Ty::I32 | Ty::I64 | Ty::U8 | Ty::F64 => {
-            body.push_str(&format!("    io::println({});\n", binding.name));
+            let _ = writeln!(body, "    io::println({});", binding.name);
         }
         Ty::Bool => {
-            body.push_str(&format!(
-                "    if {} {{ io::println(1); }} else {{ io::println(0); }}\n",
+            let _ = writeln!(
+                body,
+                "    if {} {{ io::println(1); }} else {{ io::println(0); }}",
                 binding.name
-            ));
+            );
         }
         Ty::Array | Ty::Slice => {
-            body.push_str(&format!("    io::println({}[0]);\n", binding.name));
+            let _ = writeln!(body, "    io::println({}[0]);", binding.name);
         }
         Ty::Tuple => {
-            body.push_str(&format!("    io::println({}.0);\n", binding.name));
+            let _ = writeln!(body, "    io::println({}.0);", binding.name);
         }
         Ty::Point => {
-            body.push_str(&format!("    io::println({}.x);\n", binding.name));
+            let _ = writeln!(body, "    io::println({}.x);", binding.name);
         }
         Ty::Vec2 => {
-            body.push_str(&format!("    io::println({}.y);\n", binding.name));
+            let _ = writeln!(body, "    io::println({}.y);", binding.name);
         }
         Ty::Shape => {
             // A named shape may still carry the scrutinee loan of an
@@ -923,12 +940,13 @@ fn emit_print(rng: &mut Rng, env: &mut Env, body: &mut String) {
             // check keeps alive, so the consuming helper receives a
             // fresh constructor instead of the named binding.
             let payload = rng.between(0, 99);
-            body.push_str(&format!(
-                "    io::println(helper_shape_text(Shape::Dot({payload})));\n"
-            ));
+            let _ = writeln!(
+                body,
+                "    io::println(helper_shape_text(Shape::Dot({payload})));"
+            );
         }
         Ty::Str => {
-            body.push_str(&format!("    io::println({}.display());\n", binding.name));
+            let _ = writeln!(body, "    io::println({}.display());", binding.name);
             env.needs_display = true;
         }
         Ty::Heap => unreachable!("the heap binding is filtered before the pick"),

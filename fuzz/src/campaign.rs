@@ -27,6 +27,7 @@
 //! run, so one failure never hides another. A target that produces
 //! more than the finding cap stops early and records the stop.
 
+use core::fmt::Write as _;
 use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -239,19 +240,19 @@ impl CampaignReport {
     pub fn render(&self) -> String {
         let mut text = String::new();
         text.push_str("FUZZ CAMPAIGN REPORT\n\n");
-        text.push_str(&format!("Campaign seed: {}\n", self.seed));
-        text.push_str(&format!("Total iterations: {}\n", self.total_iterations));
-        text.push_str(&format!("Total findings: {}\n", self.total_findings));
+        let _ = writeln!(text, "Campaign seed: {}", self.seed);
+        let _ = writeln!(text, "Total iterations: {}", self.total_iterations);
+        let _ = writeln!(text, "Total findings: {}", self.total_findings);
         for target in &self.targets {
             text.push_str("\n----------------------------------------\n");
-            text.push_str(&format!("Target: {}\n", target.name));
-            text.push_str(&format!("Property: {}\n", target.property));
-            text.push_str(&format!("Iterations: {}\n", target.iterations));
+            let _ = writeln!(text, "Target: {}", target.name);
+            let _ = writeln!(text, "Property: {}", target.property);
+            let _ = writeln!(text, "Iterations: {}", target.iterations);
             text.push_str("Result: ");
             if target.findings.is_empty() {
                 text.push_str("CLEAN\n");
             } else {
-                text.push_str(&format!("{} FINDINGS\n", target.findings.len()));
+                let _ = writeln!(text, "{} FINDINGS", target.findings.len());
             }
             let mut buckets = target.buckets.clone();
             buckets.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
@@ -260,18 +261,19 @@ impl CampaignReport {
             } else {
                 text.push_str("Outcomes:\n");
                 for (name, count) in buckets {
-                    text.push_str(&format!("    {name}: {count}\n"));
+                    let _ = writeln!(text, "    {name}: {count}");
                 }
             }
             for finding in &target.findings {
-                text.push_str(&format!("Finding: {finding}\n"));
+                let _ = writeln!(text, "Finding: {finding}");
             }
         }
         text.push_str("\n----------------------------------------\n");
-        text.push_str(&format!(
-            "Reproduction Command: cargo run --locked --quiet -p invar-fuzz -- --seed {} --iterations {}\n",
+        let _ = writeln!(
+            text,
+            "Reproduction Command: cargo run --locked --quiet -p invar-fuzz -- --seed {} --iterations {}",
             self.seed, self.total_iterations
-        ));
+        );
         text
     }
 }
